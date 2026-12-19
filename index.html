@@ -40,8 +40,37 @@
     const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
     const STORAGE_KEY = 'roommate_noel_html_v1';
+    const MUSIC_PREF_KEY = 'roommate_noel_music_v1';
     const COLORS = ['#dc2626', '#059669', '#d97706', '#2563eb', '#7c3aed', '#db2777', '#0891b2'];
     const CATEGORIES = ['Ăn uống', 'Điện nước', 'Internet', 'Đồ dùng chung', 'Tiền nhà', 'Khác'];
+
+    const NOTE_FREQ = {
+      C4: 261.63, D4: 293.66, E4: 329.63, F4: 349.23, G4: 392.00, A4: 440.00, B4: 493.88,
+      C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99, A5: 880.00
+    };
+
+    const XMAS_TRACKS = {
+      jingle: {
+        label: 'Jingle Bells',
+        tempoMs: 250,
+        notes: [
+          ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['E5', 1], ['E5', 2],
+          ['E5', 1], ['G5', 1], ['C5', 1.5], ['D5', 0.5], ['E5', 4],
+          ['F5', 1], ['F5', 1], ['F5', 1.5], ['F5', 0.5], ['F5', 1], ['E5', 1], ['E5', 1], ['E5', 0.5], ['E5', 0.5],
+          ['E5', 1], ['D5', 1], ['D5', 1], ['E5', 1], ['D5', 2], ['G5', 2]
+        ]
+      },
+      wish: {
+        label: 'We Wish You',
+        tempoMs: 280,
+        notes: [
+          ['G4', 1], ['C5', 1], ['C5', 0.5], ['D5', 0.5], ['C5', 0.5], ['B4', 0.5], ['A4', 1], ['A4', 1],
+          ['A4', 1], ['D5', 1], ['D5', 0.5], ['E5', 0.5], ['D5', 0.5], ['C5', 0.5], ['B4', 1], ['G4', 1],
+          ['G4', 1], ['E5', 1], ['E5', 0.5], ['F5', 0.5], ['E5', 0.5], ['D5', 0.5], ['C5', 1], ['A4', 1],
+          ['G4', 0.5], ['G4', 0.5], ['A4', 1], ['D5', 1], ['B4', 1], ['C5', 2]
+        ]
+      }
+    };
 
     const uid = () => Math.random().toString(36).slice(2, 10);
     const fmt = (n) => Number(n || 0).toLocaleString('vi-VN') + '₫';
@@ -115,6 +144,19 @@
       return payload.updated_at;
     }
 
+    async function saveUserRoomMemory(userId, roomObj, memberName) {
+      if (!userId || !roomObj?.inviteCode) return;
+      try {
+        await sb.from('user_saved_rooms').upsert({
+          user_id: userId,
+          invite_code: roomObj.inviteCode.toUpperCase(),
+          room_name: roomObj.roomName || roomObj.inviteCode,
+          member_name: memberName || '',
+          last_visited: new Date().toISOString()
+        }, { onConflict: 'user_id,invite_code' });
+      } catch (e) {}
+    }
+
     function Snowfall() {
       const flakes = useMemo(() => Array.from({ length: 18 }, (_, i) => ({
         id: i,
@@ -135,6 +177,64 @@
           ))}
         </div>
       );
+    }
+
+    function useChristmasMusic(playing, trackKey) {
+      const ctxRef = useRef(null);
+      const timerRef = useRef(null);
+      const idxRef = useRef(0);
+
+      useEffect(() => {
+        idxRef.current = 0;
+      }, [trackKey]);
+
+      useEffect(() => {
+        if (!playing) {
+          clearTimeout(timerRef.current);
+          return;
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!ctxRef.current) ctxRef.current = new AudioCtx();
+        const ctx = ctxRef.current;
+        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+        let cancelled = false;
+        const track = XMAS_TRACKS[trackKey] || XMAS_TRACKS.jingle;
+
+        const playStep = () => {
+          if (cancelled) return;
+          const [note, beats] = track.notes[idxRef.current % track.notes.length];
+          idxRef.current += 1;
+
+          const freq = NOTE_FREQ[note];
+          if (freq && ctx.state === 'running') {
+            const now = ctx.currentTime;
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(freq, now);
+
+            const dur = (beats * track.tempoMs) / 1000 * 0.85;
+            gain.gain.setValueAtTime(0.0001, now);
+            gain.gain.exponentialRampToValueAtTime(0.055, now + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now);
+            osc.stop(now + dur + 0.02);
+          }
+
+          timerRef.current = setTimeout(playStep, beats * track.tempoMs);
+        };
+
+        playStep();
+        return () => {
+          cancelled = true;
+          clearTimeout(timerRef.current);
+        };
+      }, [playing, trackKey]);
     }
 
     function computeBalances(room) {
@@ -182,11 +282,29 @@
 
     function App() {
       const [db, setDb] = useState(loadLocal);
+      const [authUser, setAuthUser] = useState(null);
+      const [savedRooms, setSavedRooms] = useState([]);
       const [roomCode, setRoomCode] = useState(() => localStorage.getItem('rm_cur_code') || null);
       const [memberId, setMemberId] = useState(() => localStorage.getItem('rm_cur_member') || null);
       const [tab, setTab] = useState('dashboard');
       const [dark, setDark] = useState(false);
       const [syncStatus, setSyncStatus] = useState('idle');
+
+      const [musicPref, setMusicPref] = useState(() => {
+        try {
+          return JSON.parse(localStorage.getItem(MUSIC_PREF_KEY) || '{}');
+        } catch {
+          return {};
+        }
+      });
+      const musicOn = !!musicPref.enabled;
+      const musicTrack = musicPref.track || 'jingle';
+
+      useEffect(() => {
+        localStorage.setItem(MUSIC_PREF_KEY, JSON.stringify({ enabled: musicOn, track: musicTrack }));
+      }, [musicOn, musicTrack]);
+
+      useChristmasMusic(musicOn, musicTrack);
 
       const [loginMode, setLoginMode] = useState('join');
       const [joinCode, setJoinCode] = useState('UTC2-2026');
@@ -208,6 +326,50 @@
 
       const lastCloudTsRef = useRef(0);
       const pushTimerRef = useRef(null);
+
+      useEffect(() => {
+        sb.auth.getSession().then(({ data }) => {
+          setAuthUser(data?.session?.user || null);
+        });
+        const { data: sub } = sb.auth.onAuthStateChange((_event, session) => {
+          setAuthUser(session?.user || null);
+        });
+        return () => sub?.subscription?.unsubscribe();
+      }, []);
+
+      useEffect(() => {
+        if (!authUser) {
+          setSavedRooms([]);
+          return;
+        }
+        const displayName = authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email?.split('@')[0] || '';
+        if (displayName) {
+          setJoinName(prev => prev || displayName);
+          setNewOwnerName(prev => prev || displayName);
+        }
+        sb.from('user_saved_rooms')
+          .select('*')
+          .eq('user_id', authUser.id)
+          .order('last_visited', { ascending: false })
+          .then(({ data }) => {
+            if (Array.isArray(data)) setSavedRooms(data);
+          });
+      }, [authUser, roomCode]);
+
+      const signInOAuth = async (provider) => {
+        setLoginErr('');
+        const { error } = await sb.auth.signInWithOAuth({
+          provider,
+          options: { redirectTo: window.location.origin + window.location.pathname }
+        });
+        if (error) setLoginErr('Lỗi đăng nhập ' + provider + ': ' + error.message);
+      };
+
+      const signOutAccount = async () => {
+        await sb.auth.signOut();
+        setAuthUser(null);
+        setSavedRooms([]);
+      };
 
       useEffect(() => {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
@@ -298,6 +460,32 @@
       const transfers = useMemo(() => room ? computeTransfers(room, balances) : [], [room, balances]);
       const memberById = (id) => room?.members.find(m => m.id === id) || { name: '?', color: '#64748b' };
 
+      const enterSavedRoom = async (saved) => {
+        setLoginErr('');
+        setLoadingLogin(true);
+        try {
+          const row = await fetchCloudRoom(saved.invite_code);
+          if (!row?.state_json) {
+            setLoginErr('Phòng "' + saved.invite_code + '" không còn tồn tại trên cloud.');
+            setLoadingLogin(false);
+            return;
+          }
+          const target = row.state_json;
+          upsertRoomState(target);
+          const chosen = target.members?.find(m => m.name.toLowerCase() === (saved.member_name || '').toLowerCase()) || target.members[0];
+          localStorage.setItem('rm_cur_code', target.inviteCode);
+          localStorage.setItem('rm_cur_member', chosen.id);
+          await saveUserRoomMemory(authUser?.id, target, chosen.name);
+          setRoomCode(target.inviteCode);
+          setMemberId(chosen.id);
+          setTab('dashboard');
+        } catch (err) {
+          setLoginErr('Lỗi mở phòng đã lưu: ' + (err.message || err));
+        } finally {
+          setLoadingLogin(false);
+        }
+      };
+
       const handleJoin = async (e) => {
         e.preventDefault();
         setLoginErr('');
@@ -335,10 +523,11 @@
           }
           upsertRoomState(target);
           localStorage.setItem('rm_cur_code', code);
-          const chosenId = chosen ? chosen.id : target.members[0].id;
-          localStorage.setItem('rm_cur_member', chosenId);
+          const chosenObj = chosen || target.members[0];
+          localStorage.setItem('rm_cur_member', chosenObj.id);
+          await saveUserRoomMemory(authUser?.id, target, chosenObj.name);
           setRoomCode(code);
-          setMemberId(chosenId);
+          setMemberId(chosenObj.id);
           setJoinPassword('');
           setTab('dashboard');
         } catch (err) {
@@ -363,6 +552,7 @@
           upsertRoomState(created);
           localStorage.setItem('rm_cur_code', created.inviteCode);
           localStorage.setItem('rm_cur_member', created.members[0].id);
+          await saveUserRoomMemory(authUser?.id, created, created.members[0].name);
           setRoomCode(created.inviteCode);
           setMemberId(created.members[0].id);
           setNewRoomPassword('');
@@ -395,16 +585,78 @@
         a.click();
       };
 
+      const renderMusicControls = () => (
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setMusicPref(p => ({ ...p, enabled: !p.enabled }))}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${musicOn ? 'bg-red-600 text-white border-red-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'}`}
+            title="Bật/tắt nhạc nền Giáng sinh"
+          >
+            {musicOn ? '🎵 Tắt nhạc' : '🎵 Nhạc Noel'}
+          </button>
+          <select
+            value={musicTrack}
+            onChange={e => setMusicPref(p => ({ ...p, track: e.target.value }))}
+            className="px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold"
+            title="Chọn giai điệu Giáng sinh"
+          >
+            <option value="jingle">Jingle Bells</option>
+            <option value="wish">We Wish You</option>
+          </select>
+        </div>
+      );
+
       if (!room) {
         return (
           <div className="min-h-screen bg-gradient-to-br from-red-900 via-rose-800 to-emerald-950 flex items-center justify-center p-4 relative overflow-hidden">
             <Snowfall />
             <div className="bg-white/95 backdrop-blur-xl rounded-3xl shadow-2xl w-full max-w-md p-6 sm:p-8 relative z-40 border border-amber-200/60">
-              <div className="text-center mb-6">
+              <div className="flex justify-end mb-2">{renderMusicControls()}</div>
+              <div className="text-center mb-5">
                 <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-br from-red-600 to-emerald-700 text-3xl shadow-lg mb-3">🎄</div>
                 <h1 className="text-2xl font-extrabold text-slate-900">Roommate Noel</h1>
-                <p className="text-sm text-slate-500 mt-1">Đồng bộ trực tuyến Supabase • Đa phòng có mật khẩu</p>
+                <p className="text-xs text-slate-500 mt-1">Đồng bộ Supabase • Lưu phòng qua Gmail / Facebook</p>
               </div>
+
+              {!authUser ? (
+                <div className="mb-5 space-y-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button onClick={() => signInOAuth('google')} className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 shadow-sm transition">
+                      <span>G</span> Google (Gmail)
+                    </button>
+                    <button onClick={() => signInOAuth('facebook')} className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-xs font-bold text-white shadow-sm transition">
+                      <span>f</span> Facebook
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-center text-slate-400">Đăng nhập để tự động lưu nhớ các phòng của bạn</div>
+                </div>
+              ) : (
+                <div className="mb-5 p-3 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-emerald-900 truncate">
+                        {authUser.user_metadata?.full_name || authUser.email}
+                      </div>
+                      <div className="text-[10px] text-emerald-700 truncate">{authUser.email || 'Đã kết nối tài khoản'}</div>
+                    </div>
+                    <button onClick={signOutAccount} className="px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100">Đăng xuất</button>
+                  </div>
+                  {savedRooms.length > 0 && (
+                    <div className="pt-2 border-t border-emerald-200/70">
+                      <div className="text-[10px] font-bold text-emerald-800 uppercase mb-1.5">Phòng đã lưu ({savedRooms.length})</div>
+                      <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                        {savedRooms.map(sr => (
+                          <button key={sr.invite_code} onClick={() => enterSavedRoom(sr)} className="w-full text-left px-3 py-2 rounded-xl bg-white hover:bg-emerald-100/70 border border-emerald-100 flex items-center justify-between transition">
+                            <span className="text-xs font-bold text-slate-800 truncate">{sr.room_name}</span>
+                            <span className="text-[10px] font-mono font-bold text-red-600">{sr.invite_code}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-xl mb-5">
                 <button onClick={() => { setLoginMode('join'); setLoginErr(''); }} className={`py-2 text-sm font-bold rounded-lg transition ${loginMode === 'join' ? 'bg-white text-red-700 shadow-sm' : 'text-slate-500'}`}>Vào bằng mã</button>
@@ -414,7 +666,7 @@
               {loginErr && <div className="mb-4 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl p-3">{loginErr}</div>}
 
               {loginMode === 'join' ? (
-                <form onSubmit={handleJoin} className="space-y-4">
+                <form onSubmit={handleJoin} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-bold text-slate-600 mb-1">Mã mời phòng</label>
                     <input value={joinCode} onChange={e => setJoinCode(e.target.value)} placeholder="VD: UTC2-2026" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-red-500 outline-none uppercase font-mono font-bold tracking-wider" />
@@ -432,7 +684,7 @@
                   </button>
                 </form>
               ) : (
-                <form onSubmit={handleCreateRoom} className="space-y-4">
+                <form onSubmit={handleCreateRoom} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-bold text-slate-600 mb-1">Tên phòng *</label>
                     <input value={newRoomName} onChange={e => setNewRoomName(e.target.value)} placeholder="VD: Phòng 302 Nhà Trọ Xanh" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none" />
@@ -507,13 +759,13 @@
                 {dark ? '☀️ Chế độ Sáng' : '🌙 Chế độ Tối'}
               </button>
               <button onClick={handleLogout} className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-red-50 hover:text-red-700 transition">
-                🚪 Đăng xuất / Đổi phòng
+                🚪 Đổi phòng
               </button>
             </div>
           </aside>
 
           <main className="flex-1 min-w-0 pb-24 md:pb-8 relative z-10">
-            <header className={`sticky top-0 z-20 backdrop-blur-md border-b px-4 sm:px-6 py-3 flex items-center justify-between ${dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white/85 border-slate-200'}`}>
+            <header className={`sticky top-0 z-20 backdrop-blur-md border-b px-4 sm:px-6 py-3 flex items-center justify-between gap-2 ${dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white/85 border-slate-200'}`}>
               <div className="flex items-center gap-2 min-w-0">
                 <span className="md:hidden text-xl">🎄</span>
                 <div className="truncate">
@@ -521,14 +773,17 @@
                   <div className="text-[11px] text-slate-500">{room.roomName} • Xin chào, <b>{me.name}</b></div>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="hidden lg:block">{renderMusicControls()}</div>
                 <span className={`px-2.5 py-1 rounded-full border text-[11px] font-bold ${syncBadge.cls}`}>{syncBadge.text}</span>
                 <button onClick={exportCSV} className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100">📥 CSV</button>
-                <button onClick={handleLogout} className="md:hidden px-2.5 py-1.5 rounded-lg bg-red-50 text-red-700 text-xs font-bold">Thoát</button>
+                <button onClick={handleLogout} className="md:hidden px-2.5 py-1.5 rounded-lg bg-red-50 text-red-700 text-xs font-bold">Đổi</button>
               </div>
             </header>
 
             <div className="max-w-5xl mx-auto p-4 sm:p-6 space-y-5">
+              <div className="lg:hidden flex justify-end">{renderMusicControls()}</div>
+
               {tab === 'dashboard' && (
                 <>
                   <div className="rounded-3xl p-5 sm:p-6 text-white bg-gradient-to-r from-red-700 via-rose-700 to-emerald-800 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
