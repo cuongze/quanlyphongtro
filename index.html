@@ -326,76 +326,91 @@
       return map;
     }
 
-    // Gợi ý chuyển khoản tối ưu + làm tròn 1.000₫ bảo toàn tổng (Hamilton)
-    function computeTransfers(members, balances, round1k = false) {
-      const debtors = [];
-      const creditors = [];
-      members.forEach(m => {
-        const b = Number(balances[m.id] || 0);
-        if (b < -1) debtors.push({ id: m.id, amount: -b });
-        else if (b > 1) creditors.push({ id: m.id, amount: b });
-      });
-      debtors.sort((a, b) => b.amount - a.amount);
-      creditors.sort((a, b) => b.amount - a.amount);
-
-      const rawList = [];
-      let i = 0, j = 0;
-      while (i < debtors.length && j < creditors.length) {
-        const pay = Math.min(debtors[i].amount, creditors[j].amount);
-        if (pay > 1) {
-          rawList.push({ fromId: debtors[i].id, toId: creditors[j].id, exactAmount: pay });
-        }
-        debtors[i].amount -= pay;
-        creditors[j].amount -= pay;
-        if (debtors[i].amount <= 1) i++;
-        if (creditors[j].amount <= 1) j++;
-      }
-
-      if (!round1k) {
-        return rawList.map(item => ({
-          ...item,
-          amount: Math.round(item.exactAmount)
-        }));
-      }
-
-      const step = 1000;
-      const totalExact = rawList.reduce((s, x) => s + x.exactAmount, 0);
-      const targetUnits = Math.round(totalExact / step);
-
-      const items = rawList.map(item => {
-        const units = item.exactAmount / step;
-        const floorUnits = Math.floor(units);
-        return {
-          ...item,
-          floorUnits,
-          rem: units - floorUnits
-        };
+    // Bù trừ chéo TỪNG CẶP dựa trực tiếp trên bảng Quyết toán (owes[A][B] vs owes[B][A])
+    function computePairwiseNetting(members, expenses, settlements = [], round1k = false) {
+      const owes = {};
+      const settled = {};
+      members.forEach(a => {
+        owes[a.id] = {};
+        settled[a.id] = {};
+        members.forEach(b => {
+          owes[a.id][b.id] = 0;
+          settled[a.id][b.id] = 0;
+        });
       });
 
-      let diffUnits = targetUnits - items.reduce((s, x) => s + x.floorUnits, 0);
-      const order = items.map((_, idx) => idx).sort((a, b) => items[b].rem - items[a].rem);
+      expenses.forEach(exp => {
+        const amt = Number(exp.amount) || 0;
+        if (amt <= 0) return;
+        const payerId = exp.payerId;
+        if (!owes[payerId]) return;
+        const participants = getValidParticipants(exp, members);
+        if (!participants.length) return;
+        const share = amt / participants.length;
+        participants.forEach(pid => {
+          if (pid !== payerId && owes[pid] && owes[pid][payerId] !== undefined) {
+            owes[pid][payerId] += share;
+          }
+        });
+      });
 
-      if (diffUnits > 0) {
-        for (let k = 0; k < diffUnits && k < order.length; k++) {
-          items[order[k]].floorUnits += 1;
+      settlements.forEach(s => {
+        const amt = Number(s.amount) || 0;
+        if (amt <= 0) return;
+        if (settled[s.fromId] && settled[s.fromId][s.toId] !== undefined) {
+          settled[s.fromId][s.toId] += amt;
         }
-      } else if (diffUnits < 0) {
-        const asc = [...order].reverse();
-        let need = -diffUnits;
-        for (let k = 0; k < asc.length && need > 0; k++) {
-          if (items[asc[k]].floorUnits > 0) {
-            items[asc[k]].floorUnits -= 1;
-            need -= 1;
+      });
+
+      const pairs = [];
+      for (let i = 0; i < members.length; i++) {
+        for (let j = i + 1; j < members.length; j++) {
+          const a = members[i];
+          const b = members[j];
+
+          const aOwesB = owes[a.id][b.id] || 0;
+          const bOwesA = owes[b.id][a.id] || 0;
+          const aPaidB = settled[a.id][b.id] || 0;
+          const bPaidA = settled[b.id][a.id] || 0;
+
+          const netAB = (aOwesB - bOwesA) - (aPaidB - bPaidA);
+          if (Math.abs(netAB) <= 1) continue;
+
+          if (netAB > 0) {
+            const exactAmount = netAB;
+            const amount = round1k ? Math.round(exactAmount / 1000) * 1000 : Math.round(exactAmount);
+            pairs.push({
+              fromId: a.id,
+              toId: b.id,
+              fromOwesTo: aOwesB,
+              toOwesFrom: bOwesA,
+              alreadyPaid: aPaidB - bPaidA,
+              exactAmount,
+              amount
+            });
+          } else {
+            const exactAmount = -netAB;
+            const amount = round1k ? Math.round(exactAmount / 1000) * 1000 : Math.round(exactAmount);
+            pairs.push({
+              fromId: b.id,
+              toId: a.id,
+              fromOwesTo: bOwesA,
+              toOwesFrom: aOwesB,
+              alreadyPaid: bPaidA - aPaidB,
+              exactAmount,
+              amount
+            });
           }
         }
       }
 
-      return items.map(item => ({
-        fromId: item.fromId,
-        toId: item.toId,
-        exactAmount: item.exactAmount,
-        amount: item.floorUnits * step
+      const byMember = members.map(m => ({
+        member: m,
+        payList: pairs.filter(p => p.fromId === m.id),
+        receiveList: pairs.filter(p => p.toId === m.id)
       }));
+
+      return { pairs, byMember };
     }
 
     function App() {
@@ -665,10 +680,11 @@
         () => room ? computeSettlementMatrixForExpenses(room.members, filteredExpenses, filteredSettlements) : [],
         [room, filteredExpenses, filteredSettlements]
       );
-      const transfers = useMemo(
-        () => room ? computeTransfers(room.members, balances, round1k) : [],
-        [room, balances, round1k]
+      const netting = useMemo(
+        () => room ? computePairwiseNetting(room.members, filteredExpenses, filteredSettlements, round1k) : { pairs: [], byMember: [] },
+        [room, filteredExpenses, filteredSettlements, round1k]
       );
+      const transfers = netting.pairs;
 
       const memberById = useCallback((id) => room?.members.find(m => m.id === id) || { name: '?', color: '#64748b' }, [room]);
 
@@ -1157,12 +1173,12 @@
                   </div>
 
                   <div className={`rounded-2xl p-5 border ${cardClass}`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                       <div>
-                        <h3 className="font-bold">Gợi ý chuyển khoản tối ưu (bù trừ chéo)</h3>
-                        {transfers.length > 0 && (
-                          <div className="text-[11px] text-slate-500">Tổng chuyển gợi ý: <b>{fmt(totalTransfers)}</b> {round1k ? '(đã làm tròn bảo toàn tổng)' : '(chính xác 1₫)'}</div>
-                        )}
+                        <h3 className="font-bold">Bù trừ chéo từ Quyết toán (hiện từng người)</h3>
+                        <div className="text-[11px] text-slate-500">
+                          Tính trực tiếp từng cặp từ bảng Quyết toán trên • {transfers.length} cặp cần chuyển • Tổng: <b>{fmt(totalTransfers)}</b>
+                        </div>
                       </div>
                       <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs font-bold">
                         <button type="button" onClick={() => setRound1k(false)} className={`px-3 py-1.5 rounded-lg transition ${!round1k ? 'bg-slate-900 text-white' : 'text-slate-600'}`}>Chính xác (1₫)</button>
@@ -1170,37 +1186,77 @@
                       </div>
                     </div>
 
-                    {transfers.length === 0 ? <div className="text-sm text-emerald-600 font-semibold py-4">🎉 Mọi người đã thanh toán xong (0₫).</div> : (
-                      <div className="space-y-3">
-                        {transfers.map((t, idx) => {
-                          const from = memberById(t.fromId);
-                          const to = memberById(t.toId);
-                          const fromBal = Math.round(balances[t.fromId] || 0);
-                          const toBal = Math.round(balances[t.toId] || 0);
+                    {netting.pairs.length === 0 ? (
+                      <div className="text-sm text-emerald-600 font-semibold py-4">🎉 Mọi người đã bù trừ xong (0₫).</div>
+                    ) : (
+                      <div className="space-y-4">
+                        {netting.byMember.map(({ member, payList, receiveList }) => {
+                          const totalPayMember = payList.reduce((s, p) => s + p.amount, 0);
+                          const totalRecvMember = receiveList.reduce((s, p) => s + p.amount, 0);
                           return (
-                            <div key={idx} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                              <div>
-                                <div className="text-sm"><b>{from.name}</b> chuyển cho <b>{to.name}</b> <span className="font-extrabold text-red-600 ml-1">{fmt(t.amount)}</span></div>
-                                <div className="text-[11px] text-slate-500 mt-0.5">
-                                  Số dư ròng: {from.name} ({fromBal >= 0 ? '+' : ''}{fmt(fromBal)}) • {to.name} ({toBal >= 0 ? '+' : ''}{fmt(toBal)}) • Gốc: {fmt(t.exactAmount)}
+                            <div key={member.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/70 dark:border-slate-700">
+                                <div className="flex items-center gap-2">
+                                  <div className="w-7 h-7 rounded-full text-white font-bold flex items-center justify-center text-xs" style={{ backgroundColor: member.color }}>{member.name[0]}</div>
+                                  <span className="font-extrabold text-sm uppercase">{member.name}</span>
+                                </div>
+                                <div className="flex items-center gap-3 text-xs font-bold">
+                                  <span className="text-red-600">Cần trả: {fmt(totalPayMember)}</span>
+                                  <span className="text-emerald-600">Sẽ nhận: {fmt(totalRecvMember)}</span>
                                 </div>
                               </div>
-                              <div className="flex gap-2 shrink-0">
-                                {(to.qrImage || to.bankAccount) && <button onClick={() => setQrModal({ member: to, amount: t.amount, note: `${from.name} tra tien phong` })} className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-900 font-bold text-xs">Mã QR</button>}
-                                <button
-                                  onClick={() => runProtectedAction(
-                                    'Xác nhận đã chuyển khoản',
-                                    `Ghi nhận ${from.name} đã chuyển ${fmt(t.amount)} cho ${to.name}.`,
-                                    () => updateRoom(r => ({
-                                      ...r,
-                                      settlements: [{ id: uid(), fromId: t.fromId, toId: t.toId, amount: t.amount, date: selectedMonth === 'all' ? todayStr() : `${selectedMonth}-28` }, ...r.settlements]
-                                    }))
-                                  )}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold text-xs"
-                                >
-                                  🔒 Đã chuyển
-                                </button>
-                              </div>
+
+                              {payList.length === 0 && receiveList.length === 0 && (
+                                <div className="text-xs text-slate-400">Không còn khoản cần chuyển/nhận.</div>
+                              )}
+
+                              {payList.map((t, idx) => {
+                                const to = memberById(t.toId);
+                                return (
+                                  <div key={`pay-${idx}`} className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                    <div>
+                                      <div className="text-sm">
+                                        <b>{member.name}</b> chuyển cho <b>{to.name}</b>{' '}
+                                        <span className="font-extrabold text-red-600 ml-1">{fmt(t.amount)}</span>
+                                      </div>
+                                      <div className="text-[11px] text-slate-500 mt-0.5">
+                                        Quyết toán: {member.name} nợ {to.name} ({fmt(t.fromOwesTo)}) − {to.name} nợ {member.name} ({fmt(t.toOwesFrom)})
+                                        {t.alreadyPaid !== 0 ? ` − Đã bù (${fmt(t.alreadyPaid)})` : ''} • Gốc: {fmt(t.exactAmount)}
+                                      </div>
+                                    </div>
+                                    <div className="flex gap-2 shrink-0">
+                                      {(to.qrImage || to.bankAccount) && (
+                                        <button onClick={() => setQrModal({ member: to, amount: t.amount, note: `${member.name} tra tien ${to.name}` })} className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-900 font-bold text-xs">Mã QR</button>
+                                      )}
+                                      <button
+                                        onClick={() => runProtectedAction(
+                                          'Xác nhận đã chuyển khoản',
+                                          `Ghi nhận ${member.name} đã chuyển ${fmt(t.amount)} cho ${to.name}.`,
+                                          () => updateRoom(r => ({
+                                            ...r,
+                                            settlements: [{ id: uid(), fromId: t.fromId, toId: t.toId, amount: t.amount, date: selectedMonth === 'all' ? todayStr() : `${selectedMonth}-28` }, ...r.settlements]
+                                          }))
+                                        )}
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold text-xs"
+                                      >
+                                        🔒 Đã chuyển
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+
+                              {receiveList.map((t, idx) => {
+                                const from = memberById(t.fromId);
+                                return (
+                                  <div key={`recv-${idx}`} className="px-3 py-2 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900 text-xs flex flex-wrap items-center justify-between gap-2">
+                                    <span>
+                                      Nhận từ <b>{from.name}</b>: <b className="text-emerald-700 dark:text-emerald-400">{fmt(t.amount)}</b>
+                                      <span className="text-slate-500 ml-1.5">({from.name} nợ {fmt(t.fromOwesTo)} − bạn nợ {fmt(t.toOwesFrom)})</span>
+                                    </span>
+                                  </div>
+                                );
+                              })}
                             </div>
                           );
                         })}
