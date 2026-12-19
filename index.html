@@ -321,27 +321,65 @@
       return map;
     }
 
-    function computeTransfers(members, balances) {
+    function roundBalancesPreserveZero(members, rawBalances) {
+      const rounded = {};
+      const exactSum = members.reduce((s, m) => s + (Number(rawBalances[m.id]) || 0), 0);
+      let roundedSum = 0;
+
+      members.forEach((m) => {
+        const val = Math.round(Number(rawBalances[m.id]) || 0);
+        rounded[m.id] = val;
+        roundedSum += val;
+      });
+
+      const diff = Math.round(exactSum) - roundedSum;
+      if (diff !== 0 && members.length > 0) {
+        const anchor = members.reduce((best, m) =>
+          Math.abs(rawBalances[m.id] || 0) > Math.abs(rawBalances[best.id] || 0) ? m : best
+        , members[0]);
+        rounded[anchor.id] = (rounded[anchor.id] || 0) + diff;
+      }
+      return rounded;
+    }
+
+    function computeTransfers(members, balances, step = 1) {
+      const safeStep = step >= 1000 ? step : 1;
+      const cleanBal = roundBalancesPreserveZero(members, balances);
+
       const debtors = [];
       const creditors = [];
-      members.forEach(m => {
-        const b = Math.round(balances[m.id] || 0);
-        if (b < -100) debtors.push({ id: m.id, amount: -b });
-        else if (b > 100) creditors.push({ id: m.id, amount: b });
+
+      members.forEach((m) => {
+        const b = cleanBal[m.id] || 0;
+        if (b < 0) debtors.push({ id: m.id, amount: Math.abs(b) });
+        else if (b > 0) creditors.push({ id: m.id, amount: b });
       });
+
       debtors.sort((a, b) => b.amount - a.amount);
       creditors.sort((a, b) => b.amount - a.amount);
+
       const res = [];
-      let i = 0, j = 0;
+      let i = 0;
+      let j = 0;
+
       while (i < debtors.length && j < creditors.length) {
-        const pay = Math.min(debtors[i].amount, creditors[j].amount);
-        if (pay > 0) res.push({ fromId: debtors[i].id, toId: creditors[j].id, amount: pay });
-        debtors[i].amount -= pay;
-        creditors[j].amount -= pay;
-        if (debtors[i].amount <= 100) i++;
-        if (creditors[j].amount <= 100) j++;
+        const rawPay = Math.min(debtors[i].amount, creditors[j].amount);
+        const pay = safeStep > 1 ? Math.round(rawPay / safeStep) * safeStep : rawPay;
+        if (pay > 0) {
+          res.push({
+            fromId: debtors[i].id,
+            toId: creditors[j].id,
+            amount: pay,
+            rawAmount: rawPay
+          });
+        }
+        debtors[i].amount -= rawPay;
+        creditors[j].amount -= rawPay;
+        if (debtors[i].amount < 1) i++;
+        if (creditors[j].amount < 1) j++;
       }
-      return res;
+
+      return { transfers: res, cleanBalances: cleanBal };
     }
 
     function App() {
@@ -387,6 +425,7 @@
 
       const [selectedMonth, setSelectedMonth] = useState('all');
       const [billMonth, setBillMonth] = useState('all');
+      const [transferStep, setTransferStep] = useState(1);
 
       const lastCloudTsRef = useRef(0);
       const pushTimerRef = useRef(null);
@@ -408,6 +447,11 @@
       }, [db, roomCode]);
 
       const me = room ? (room.members.find(m => m.id === memberId) || room.members[0]) : null;
+
+      const isRoomLeader = useMemo(() => {
+        if (!room || !me) return false;
+        return me.role === 'Chủ phòng' || room.members[0]?.id === me.id;
+      }, [room, me]);
 
       const upsertRoomState = useCallback((nextRoom) => {
         const normalized = normalizeRoom({ ...nextRoom, inviteCode: nextRoom.inviteCode.toUpperCase() });
@@ -511,6 +555,68 @@
         setAuthAction({ title, desc, onVerified: fn });
       };
 
+      const handleRemoveMember = (targetMember) => {
+        if (!room || !targetMember || !me) return;
+        if (!isRoomLeader) {
+          showToast('Chỉ trưởng phòng mới có quyền xóa thành viên.');
+          return;
+        }
+        if (room.members.length <= 1) {
+          showToast('Phòng phải có ít nhất 1 thành viên.');
+          return;
+        }
+        if (targetMember.id === me.id) {
+          showToast('Không thể tự xóa tài khoản trưởng phòng đang đăng nhập.');
+          return;
+        }
+
+        const hasExpenses = room.expenses.some(
+          e => e.payerId === targetMember.id || (e.participants || []).includes(targetMember.id)
+        );
+        const hasSettlements = room.settlements.some(
+          s => s.fromId === targetMember.id || s.toId === targetMember.id
+        );
+
+        const warningText = (hasExpenses || hasSettlements)
+          ? `Thành viên "${targetMember.name}" có lịch sử chi tiêu/quyết toán. Xóa sẽ lọc họ khỏi danh sách thành viên (nên chốt/xuất CSV tháng trước nếu cần lưu vết).`
+          : `Xóa thành viên "${targetMember.name}" khỏi phòng ${room.inviteCode}?`;
+
+        const doDelete = () => {
+          updateRoom(r => {
+            const nextMembers = r.members.filter(m => m.id !== targetMember.id);
+            const fallbackId = nextMembers[0]?.id;
+            const nextExpenses = r.expenses.map(e => ({
+              ...e,
+              payerId: e.payerId === targetMember.id ? fallbackId : e.payerId,
+              participants: (e.participants || []).filter(id => id !== targetMember.id)
+            }));
+            const nextChores = r.chores.map(c => ({
+              ...c,
+              assigneeId: c.assigneeId === targetMember.id ? fallbackId : c.assigneeId
+            }));
+            return {
+              ...r,
+              members: nextMembers,
+              expenses: nextExpenses,
+              chores: nextChores
+            };
+          });
+          showToast(`Đã xóa thành viên ${targetMember.name}`);
+        };
+
+        if (!confirm(warningText)) return;
+
+        if (room.passwordHash) {
+          runProtectedAction(
+            `Xóa thành viên ${targetMember.name}`,
+            `Nhập mật khẩu phòng để xác nhận xóa "${targetMember.name}".`,
+            doDelete
+          );
+        } else {
+          doDelete();
+        }
+      };
+
       const resetSyncWithExpenses = async () => {
         if (!room) return;
         const scopeLabel = selectedMonth === 'all' ? 'tất cả tháng' : `tháng ${selectedMonth}`;
@@ -566,9 +672,9 @@
         () => room ? computeSettlementMatrixForExpenses(room.members, filteredExpenses, filteredSettlements) : [],
         [room, filteredExpenses, filteredSettlements]
       );
-      const transfers = useMemo(
-        () => room ? computeTransfers(room.members, balances) : [],
-        [room, balances]
+      const { transfers, cleanBalances } = useMemo(
+        () => room ? computeTransfers(room.members, balances, transferStep) : { transfers: [], cleanBalances: {} },
+        [room, balances, transferStep]
       );
 
       const memberById = useCallback((id) => room?.members.find(m => m.id === id) || { name: '?', color: '#64748b' }, [room]);
@@ -801,7 +907,7 @@
       ];
 
       const totalFilteredExpense = filteredExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-      const myBalance = Math.round(balances[me.id] || 0);
+      const myBalance = cleanBalances[me.id] ?? Math.round(balances[me.id] || 0);
       const filteredBills = billMonth === 'all' ? room.bills : room.bills.filter(b => (b.dueDate || b.paidAt || '').slice(0, 7) === billMonth);
 
       const syncBadge = {
@@ -810,6 +916,8 @@
         offline: { text: 'Offline / Lỗi cloud', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
         idle: { text: 'Sẵn sàng', cls: 'bg-slate-100 text-slate-600 border-slate-200' }
       }[syncStatus];
+
+      const otherNamesOf = (id) => room.members.filter(m => m.id !== id).map(m => m.name).join(' + ') || 'người khác';
 
       return (
         <div className={`min-h-screen flex ${bgClass} transition-colors`}>
@@ -848,7 +956,7 @@
                 <span className="md:hidden text-xl">🎄</span>
                 <div className="truncate">
                   <div className="font-extrabold text-sm sm:text-base truncate">{navItems.find(i => i.id === tab)?.label}</div>
-                  <div className="text-[11px] text-slate-500">{room.roomName} • Xin chào, <b>{me.name}</b></div>
+                  <div className="text-[11px] text-slate-500">{room.roomName} • Xin chào, <b>{me.name}</b> {isRoomLeader && <span className="text-amber-600 font-bold">(Trưởng phòng)</span>}</div>
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -1015,9 +1123,69 @@
                     </div>
                   )}
 
+                  {/* BẢNG QUYẾT TOÁN TỰ ĐỘNG THEO DẤU TÍCH NGƯỜI TRẢ & NGƯỜI DÙNG */}
+                  <div className={`rounded-2xl border overflow-hidden ${cardClass}`}>
+                    <div className="px-4 py-3 bg-emerald-700 text-white font-extrabold text-sm sm:text-base text-center tracking-wide">
+                      BẢNG QUYẾT TOÁN TỰ ĐỘNG THEO DẤU TÍCH NGƯỜI TRẢ & NGƯỜI DÙNG
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs sm:text-sm border-collapse">
+                        <thead>
+                          <tr className="bg-emerald-600 text-white">
+                            <th className="text-left px-3.5 py-2.5 font-extrabold border-r border-emerald-500/50">Thành phần Chỉ Số Quyết Toán</th>
+                            <th className="text-left px-3.5 py-2.5 font-extrabold border-r border-emerald-500/50">Công thức Tự Động Theo Tích</th>
+                            <th className="text-right px-3.5 py-2.5 font-extrabold whitespace-nowrap">Giá trị</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {settlementMatrix.map(({ member, payToOthers, totalReceive, totalPay }, idx) => {
+                            const rowBg = idx % 3 === 0 ? 'bg-cyan-50/70 dark:bg-cyan-950/20' : idx % 3 === 1 ? 'bg-amber-50/70 dark:bg-amber-950/20' : 'bg-emerald-50/70 dark:bg-emerald-950/20';
+                            const othersText = otherNamesOf(member.id);
+                            return (
+                              <React.Fragment key={member.id}>
+                                <tr className={`${rowBg} border-t border-slate-200 dark:border-slate-800`}>
+                                  <td className="px-3.5 py-2 font-extrabold uppercase tracking-wide border-r border-slate-200/80 dark:border-slate-800">{member.name}</td>
+                                  <td className="px-3.5 py-2 font-bold text-slate-600 dark:text-slate-300 border-r border-slate-200/80 dark:border-slate-800">THÔNG TIN TỔNG QUAN</td>
+                                  <td className="px-3.5 py-2 text-right font-extrabold text-slate-700 dark:text-slate-200">—</td>
+                                </tr>
+                                {payToOthers.map((p, pIdx) => (
+                                  <tr key={p.id} className="border-t border-slate-100 dark:border-slate-800/80">
+                                    <td className="px-3.5 py-1.5 italic text-slate-700 dark:text-slate-200 border-r border-slate-200/80 dark:border-slate-800">
+                                      - {pIdx === 0 ? `Trả cho ${p.name}` : `Trả lại cho ${p.name}`}
+                                    </td>
+                                    <td className="px-3.5 py-1.5 italic text-slate-500 dark:text-slate-400 border-r border-slate-200/80 dark:border-slate-800">
+                                      Tổng phần {member.name} phải trả cho {p.name} (các món {p.name} trả mà {member.name} có dùng)
+                                    </td>
+                                    <td className={`px-3.5 py-1.5 text-right font-bold whitespace-nowrap ${p.amount > 0 ? 'text-red-600' : 'text-slate-400'}`}>
+                                      {fmt(p.amount)}
+                                    </td>
+                                  </tr>
+                                ))}
+                                <tr className="border-t border-slate-100 dark:border-slate-800/80">
+                                  <td className="px-3.5 py-1.5 italic text-emerald-700 dark:text-emerald-400 border-r border-slate-200/80 dark:border-slate-800">- Tổng thu về</td>
+                                  <td className="px-3.5 py-1.5 italic text-slate-500 dark:text-slate-400 border-r border-slate-200/80 dark:border-slate-800">
+                                    Tiền {member.name} thu lại từ những người khác cho các món {member.name} đã tích trả tiền
+                                  </td>
+                                  <td className="px-3.5 py-1.5 text-right font-extrabold text-emerald-600 whitespace-nowrap">{fmt(totalReceive)}</td>
+                                </tr>
+                                <tr className="border-t border-slate-100 dark:border-slate-800/80">
+                                  <td className="px-3.5 py-1.5 italic text-rose-700 dark:text-rose-400 border-r border-slate-200/80 dark:border-slate-800">- Tổng trả cho người khác</td>
+                                  <td className="px-3.5 py-1.5 italic text-slate-500 dark:text-slate-400 border-r border-slate-200/80 dark:border-slate-800">
+                                    Tổng cộng {member.name} cần thanh toán cho {othersText}
+                                  </td>
+                                  <td className="px-3.5 py-1.5 text-right font-extrabold text-red-600 whitespace-nowrap">{fmt(totalPay)}</td>
+                                </tr>
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
                   <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {settlementMatrix.map(({ member, payToOthers, totalReceive, totalPay, paidOut, receivedIn }) => {
-                      const net = Math.round(balances[member.id] || 0);
+                      const net = cleanBalances[member.id] ?? Math.round(balances[member.id] || 0);
                       return (
                         <div key={member.id} className={`rounded-2xl p-4 border ${cardClass} space-y-2.5`}>
                           <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
@@ -1057,15 +1225,41 @@
                   </div>
 
                   <div className={`rounded-2xl p-5 border ${cardClass}`}>
-                    <h3 className="font-bold mb-3">Gợi ý chuyển khoản tối ưu (bù trừ chéo)</h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <h3 className="font-bold">Gợi ý chuyển khoản tối ưu (bù trừ chéo)</h3>
+                      <div className="inline-flex rounded-xl border overflow-hidden text-xs font-bold">
+                        <button
+                          type="button"
+                          onClick={() => setTransferStep(1)}
+                          className={`px-2.5 py-1 ${transferStep === 1 ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}
+                        >
+                          Chính xác (1₫)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTransferStep(1000)}
+                          className={`px-2.5 py-1 ${transferStep === 1000 ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}
+                        >
+                          Làm tròn 1.000₫
+                        </button>
+                      </div>
+                    </div>
                     {transfers.length === 0 ? <div className="text-sm text-emerald-600 font-semibold py-4">🎉 Mọi người đã thanh toán xong (0₫).</div> : (
                       <div className="space-y-3">
                         {transfers.map((t, idx) => {
                           const from = memberById(t.fromId);
                           const to = memberById(t.toId);
+                          const fromNet = cleanBalances[t.fromId] || 0;
+                          const toNet = cleanBalances[t.toId] || 0;
                           return (
                             <div key={idx} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                              <div className="text-sm"><b>{from.name}</b> chuyển cho <b>{to.name}</b> <span className="font-extrabold text-red-600 ml-1">{fmt(t.amount)}</span></div>
+                              <div>
+                                <div className="text-sm"><b>{from.name}</b> chuyển cho <b>{to.name}</b> <span className="font-extrabold text-red-600 ml-1">{fmt(t.amount)}</span></div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  Số dư ròng: {from.name} ({fmt(fromNet)}) • {to.name} (+{fmt(toNet)})
+                                  {transferStep === 1000 && t.rawAmount !== t.amount ? ` • Gốc: ${fmt(t.rawAmount)}` : ''}
+                                </div>
+                              </div>
                               <div className="flex gap-2">
                                 {(to.qrImage || to.bankAccount) && <button onClick={() => setQrModal({ member: to, amount: t.amount, note: `${from.name} tra tien phong` })} className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-900 font-bold text-xs">Mã QR</button>}
                                 <button
@@ -1264,6 +1458,9 @@
                         <div className="flex gap-2">
                           <button onClick={() => setMemberModal(m)} className="flex-1 py-1.5 rounded-lg border text-xs font-bold">Sửa / Tải QR</button>
                           {(m.qrImage || m.bankAccount) && <button onClick={() => setQrModal({ member: m, amount: 0, note: '' })} className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-900 text-xs font-bold">Xem QR</button>}
+                          {isRoomLeader && m.id !== me.id && (
+                            <button onClick={() => handleRemoveMember(m)} className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 text-xs font-bold">Xóa</button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1286,7 +1483,7 @@
             setExpModal(null);
           }} />}
 
-          {memberModal && <MemberModal roomCode={room.inviteCode} initial={memberModal === 'new' ? null : memberModal} onClose={() => setMemberModal(null)} onSave={(m) => {
+          {memberModal && <MemberModal roomCode={room.inviteCode} isRoomLeader={isRoomLeader} initial={memberModal === 'new' ? null : memberModal} onClose={() => setMemberModal(null)} onSave={(m) => {
             updateRoom(r => ({ ...r, members: r.members.some(x => x.id === m.id) ? r.members.map(x => x.id === m.id ? m : x) : [...r.members, m] }));
             setMemberModal(null);
           }} />}
@@ -1446,7 +1643,7 @@
       );
     }
 
-    function MemberModal({ roomCode, initial, onClose, onSave }) {
+    function MemberModal({ roomCode, isRoomLeader, initial, onClose, onSave }) {
       const [name, setName] = useState(initial?.name || '');
       const [role, setRole] = useState(initial?.role || 'Thành viên');
       const [color, setColor] = useState(initial?.color || COLORS[0]);
@@ -1478,7 +1675,14 @@
           <form onSubmit={(e) => { e.preventDefault(); if (!name.trim()) return; onSave({ id: initial?.id || uid(), name: name.trim(), role, color, bankName, bankAccount, bankHolder: name.trim(), qrImage }); }} className="bg-white text-slate-900 rounded-2xl w-full max-w-md p-6 space-y-3 shadow-2xl my-6">
             <h3 className="text-lg font-extrabold">{initial ? 'Chỉnh sửa thành viên' : 'Thêm thành viên'}</h3>
             <input required value={name} onChange={e => setName(e.target.value)} placeholder="Tên thành viên" className="w-full px-3.5 py-2 rounded-xl border" />
-            <input value={role} onChange={e => setRole(e.target.value)} placeholder="Vai trò" className="w-full px-3.5 py-2 rounded-xl border" />
+            {isRoomLeader ? (
+              <select value={role} onChange={e => setRole(e.target.value)} className="w-full px-3.5 py-2 rounded-xl border">
+                <option value="Chủ phòng">Chủ phòng</option>
+                <option value="Thành viên">Thành viên</option>
+              </select>
+            ) : (
+              <input value={role} readOnly className="w-full px-3.5 py-2 rounded-xl border bg-slate-50 text-slate-500" />
+            )}
             <div className="flex gap-2">{COLORS.map(c => <button key={c} type="button" onClick={() => setColor(c)} className={`w-7 h-7 rounded-full border-2 ${color === c ? 'border-slate-900 scale-110' : 'border-transparent'}`} style={{ backgroundColor: c }} />)}</div>
             <input value={bankName} onChange={e => setBankName(e.target.value)} placeholder="Ngân hàng (VD: MB, VCB)" className="w-full px-3.5 py-2 rounded-xl border" />
             <input value={bankAccount} onChange={e => setBankAccount(e.target.value)} placeholder="Số tài khoản" className="w-full px-3.5 py-2 rounded-xl border" />
