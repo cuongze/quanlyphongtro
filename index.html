@@ -33,7 +33,7 @@
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect, useMemo, useRef } = React;
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
 
     const SUPABASE_URL = 'https://omanxpedcfgmhajznmwl.supabase.co';
     const SUPABASE_KEY = 'sb_publishable_DX56EwqRZnTkaUbTWmmrHg_fD4nwEi-';
@@ -108,6 +108,7 @@
 
     const normalizeRoom = (r) => ({
       ...r,
+      members: Array.isArray(r.members) ? r.members : [],
       expenses: Array.isArray(r.expenses) ? r.expenses : [],
       bills: Array.isArray(r.bills) ? r.bills : [],
       chores: Array.isArray(r.chores) ? r.chores : [],
@@ -238,7 +239,6 @@
       }, [playing, trackKey]);
     }
 
-    // Lọc danh sách người dùng hợp lệ (đảm bảo không chia cho thành viên đã bị xóa)
     function getValidParticipants(exp, members) {
       const validIds = new Set(members.map(m => m.id));
       const raw = (exp.participants && exp.participants.length) ? exp.participants : members.map(m => m.id);
@@ -246,7 +246,6 @@
       return filtered.length ? filtered : members.map(m => m.id);
     }
 
-    // Tính ma trận quyết toán giống sheet QuyetToan trong Excel
     function computeSettlementMatrixForExpenses(members, expenses, settlements = []) {
       const owes = {};
       members.forEach(a => {
@@ -269,7 +268,6 @@
         });
       });
 
-      // Trừ phần đã chuyển khoản đúng chiều nợ gốc (nếu có)
       const paidOut = {};
       const receivedIn = {};
       members.forEach(m => { paidOut[m.id] = 0; receivedIn[m.id] = 0; });
@@ -279,9 +277,6 @@
         if (amt <= 0) return;
         if (paidOut[s.fromId] !== undefined) paidOut[s.fromId] += amt;
         if (receivedIn[s.toId] !== undefined) receivedIn[s.toId] += amt;
-        if (owes[s.fromId] && owes[s.fromId][s.toId] !== undefined) {
-          owes[s.fromId][s.toId] = Math.max(0, owes[s.fromId][s.toId] - amt);
-        }
       });
 
       return members.map(member => {
@@ -304,7 +299,6 @@
       });
     }
 
-    // Số dư ròng chuẩn xác theo từng món chi + chuyển khoản đã ghi nhận
     function computeBalancesForExpenses(members, expenses, settlements = []) {
       const map = {};
       members.forEach(m => { map[m.id] = 0; });
@@ -357,6 +351,7 @@
       const [tab, setTab] = useState('dashboard');
       const [dark, setDark] = useState(false);
       const [syncStatus, setSyncStatus] = useState('idle');
+      const [toast, setToast] = useState('');
 
       const [musicPref, setMusicPref] = useState(() => {
         try { return JSON.parse(localStorage.getItem(MUSIC_PREF_KEY) || '{}'); }
@@ -390,12 +385,17 @@
       const [authAction, setAuthAction] = useState(null);
       const [selectedHistoryClosure, setSelectedHistoryClosure] = useState(null);
 
-      // Mặc định 'all' để Chi tiêu và Quyết toán luôn đồng bộ 100%
       const [selectedMonth, setSelectedMonth] = useState('all');
       const [billMonth, setBillMonth] = useState('all');
 
       const lastCloudTsRef = useRef(0);
       const pushTimerRef = useRef(null);
+
+      const showToast = useCallback((msg) => {
+        setToast(msg);
+        clearTimeout(window.__rmToastTimer);
+        window.__rmToastTimer = setTimeout(() => setToast(''), 3000);
+      }, []);
 
       useEffect(() => {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
@@ -409,7 +409,7 @@
 
       const me = room ? (room.members.find(m => m.id === memberId) || room.members[0]) : null;
 
-      const upsertRoomState = (nextRoom) => {
+      const upsertRoomState = useCallback((nextRoom) => {
         const normalized = normalizeRoom({ ...nextRoom, inviteCode: nextRoom.inviteCode.toUpperCase() });
         setDb(prev => {
           const idx = prev.rooms.findIndex(r => r.inviteCode.toUpperCase() === normalized.inviteCode);
@@ -418,7 +418,29 @@
             : [...prev.rooms, normalized];
           return { ...prev, rooms };
         });
-      };
+      }, []);
+
+      const syncFromCloud = useCallback(async (code, forcePushLocal = false) => {
+        if (!code) return;
+        setSyncStatus('syncing');
+        try {
+          const row = await fetchCloudRoom(code);
+          if (row && row.state_json && row.state_json.inviteCode) {
+            lastCloudTsRef.current = new Date(row.updated_at || 0).getTime();
+            upsertRoomState(row.state_json);
+            setSyncStatus('synced');
+            return row.state_json;
+          }
+          if (forcePushLocal && room) {
+            const ts = await pushCloudRoom(room);
+            lastCloudTsRef.current = new Date(ts).getTime();
+            setSyncStatus('synced');
+          }
+        } catch {
+          setSyncStatus('offline');
+        }
+        return null;
+      }, [room, upsertRoomState]);
 
       useEffect(() => {
         if (!roomCode) return;
@@ -462,9 +484,9 @@
           .subscribe();
 
         return () => { active = false; sb.removeChannel(channel); };
-      }, [roomCode]);
+      }, [roomCode, upsertRoomState]);
 
-      const updateRoom = (updater) => {
+      const updateRoom = useCallback((updater) => {
         if (!room) return;
         const nextRoom = normalizeRoom(typeof updater === 'function' ? updater(room) : updater);
         upsertRoomState(nextRoom);
@@ -475,15 +497,41 @@
             .then(ts => { lastCloudTsRef.current = new Date(ts).getTime(); setSyncStatus('synced'); })
             .catch(() => setSyncStatus('offline'));
         }, 250);
-      };
+      }, [room, upsertRoomState]);
 
-      const runProtectedAction = (title, desc, fn) => {
+      const runProtectedAction = (title, desc, fn, allowWithoutPassword = false) => {
         if (!room?.passwordHash) {
-          alert('Phòng chưa đặt mật khẩu. Hãy vào tab Thành viên → Mật khẩu phòng để đặt mật khẩu trước khi thanh toán/chốt tháng.');
-          setTab('members');
+          if (allowWithoutPassword) {
+            fn();
+            return;
+          }
+          setPasswordModal(true);
           return;
         }
         setAuthAction({ title, desc, onVerified: fn });
+      };
+
+      const resetSyncWithExpenses = async () => {
+        if (!room) return;
+        const scopeLabel = selectedMonth === 'all' ? 'tất cả tháng' : `tháng ${selectedMonth}`;
+        if (!confirm(`Reset lịch sử chuyển khoản bù trừ của ${scopeLabel} và đồng bộ lại theo Chi tiêu? (Khoản chi và thành viên được giữ nguyên)`)) return;
+
+        const nextSettlements = selectedMonth === 'all'
+          ? []
+          : room.settlements.filter(s => (s.date || '').slice(0, 7) !== selectedMonth);
+
+        const nextRoom = normalizeRoom({ ...room, settlements: nextSettlements });
+        upsertRoomState(nextRoom);
+        setSyncStatus('syncing');
+        try {
+          const ts = await pushCloudRoom(nextRoom);
+          lastCloudTsRef.current = new Date(ts).getTime();
+          setSyncStatus('synced');
+          showToast(`Đã reset & đồng bộ Quyết toán theo Chi tiêu (${scopeLabel})`);
+        } catch {
+          setSyncStatus('offline');
+          showToast('Đã reset cục bộ (lỗi đồng bộ Supabase)');
+        }
       };
 
       const allMonths = useMemo(() => {
@@ -496,7 +544,7 @@
         return Array.from(set).sort().reverse();
       }, [room]);
 
-      const isMonthLocked = (m) => !!(room && m && room.lockedMonths.includes(m));
+      const isMonthLocked = useCallback((m) => !!(room && m && room.lockedMonths.includes(m)), [room]);
 
       const filteredExpenses = useMemo(() => {
         if (!room) return [];
@@ -523,10 +571,10 @@
         [room, balances]
       );
 
-      const memberById = (id) => room?.members.find(m => m.id === id) || { name: '?', color: '#64748b' };
+      const memberById = useCallback((id) => room?.members.find(m => m.id === id) || { name: '?', color: '#64748b' }, [room]);
 
       const closeAndLockMonth = (monthToClose) => {
-        if (!room || !monthToClose || monthToClose === 'all') return;
+        if (!room || !monthToClose || monthToClose === 'all' || !me) return;
         const mExpenses = room.expenses.filter(e => (e.date || '').slice(0, 7) === monthToClose);
         const mSettlements = room.settlements.filter(s => (s.date || '').slice(0, 7) === monthToClose);
         const total = mExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
@@ -563,7 +611,7 @@
           const parts = getValidParticipants(e, room.members);
           const share = parts.length ? Math.round((Number(e.amount) || 0) / parts.length) : 0;
           const names = parts.map(id => memberById(id).name).join(' / ');
-          rows.push([closure.month, e.date, '"' + e.title.replace(/"/g, '""') + '"', e.category, memberById(e.payerId).name, e.amount, parts.length, share, '"' + names + '"']);
+          rows.push([closure.month, e.date, '"' + String(e.title || '').replace(/"/g, '""') + '"', e.category, memberById(e.payerId).name, e.amount, parts.length, share, '"' + names + '"']);
         });
         const csv = '\uFEFF' + rows.map(r => r.join(',')).join('\n');
         const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -581,7 +629,7 @@
           const parts = getValidParticipants(e, room.members);
           const share = parts.length ? Math.round((Number(e.amount) || 0) / parts.length) : 0;
           const names = parts.map(id => memberById(id).name).join(' / ');
-          rows.push([e.date, '"' + e.title.replace(/"/g, '""') + '"', e.category, memberById(e.payerId).name, e.amount, parts.length, share, '"' + names + '"', isMonthLocked(m) ? 'Đã khóa' : 'Đang mở']);
+          rows.push([e.date, '"' + String(e.title || '').replace(/"/g, '""') + '"', e.category, memberById(e.payerId).name, e.amount, parts.length, share, '"' + names + '"', isMonthLocked(m) ? 'Đã khóa' : 'Đang mở']);
         });
         const csv = '\uFEFF' + rows.map(r => r.join(',')).join('\n');
         const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -766,6 +814,12 @@
       return (
         <div className={`min-h-screen flex ${bgClass} transition-colors`}>
           <Snowfall />
+          {toast && (
+            <div className="fixed top-16 right-4 z-50 bg-slate-900 text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-xl border border-slate-700">
+              {toast}
+            </div>
+          )}
+
           <aside className={`hidden md:flex flex-col w-64 border-r ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'} p-4 sticky top-0 h-screen z-20`}>
             <div className="flex items-center gap-3 px-2 mb-6">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-red-600 to-emerald-700 flex items-center justify-center text-xl shadow">🎄</div>
@@ -782,6 +836,7 @@
               ))}
             </nav>
             <div className={`pt-4 border-t ${dark ? 'border-slate-800' : 'border-slate-100'} space-y-2`}>
+              <button onClick={() => syncFromCloud(room.inviteCode, true).then(() => showToast('Đã kéo & đồng bộ cloud'))} className={`w-full py-2 px-3 rounded-xl text-xs font-bold border ${dark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-200 hover:bg-slate-50'}`}>☁️ Đồng bộ lại cloud</button>
               <button onClick={() => setDark(!dark)} className={`w-full py-2 px-3 rounded-xl text-xs font-bold border ${dark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-200 hover:bg-slate-50'}`}>{dark ? '☀️ Chế độ Sáng' : '🌙 Chế độ Tối'}</button>
               <button onClick={handleLogout} className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-red-50 hover:text-red-700 transition">🚪 Đổi phòng</button>
             </div>
@@ -798,7 +853,7 @@
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <div className="hidden lg:block">{renderMusicControls()}</div>
-                <span className={`px-2.5 py-1 rounded-full border text-[11px] font-bold ${syncBadge.cls}`}>{syncBadge.text}</span>
+                <button onClick={() => syncFromCloud(room.inviteCode, true).then(() => showToast('Đã đồng bộ cloud'))} className={`px-2.5 py-1 rounded-full border text-[11px] font-bold ${syncBadge.cls}`}>{syncBadge.text}</button>
                 <button onClick={exportCSV} className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100">📥 CSV</button>
                 <button onClick={handleLogout} className="md:hidden px-2.5 py-1.5 rounded-lg bg-red-50 text-red-700 text-xs font-bold">Đổi</button>
               </div>
@@ -862,6 +917,17 @@
                         <option value="all">Tất cả tháng</option>
                         {allMonths.map(m => <option key={m} value={m}>Tháng {m} {isMonthLocked(m) ? '(Đã khóa)' : ''}</option>)}
                       </select>
+                      <button
+                        onClick={() => runProtectedAction(
+                          'Reset đồng bộ Chi tiêu',
+                          'Xóa lịch sử chuyển khoản bù trừ để đồng bộ lại Quyết toán theo Chi tiêu.',
+                          resetSyncWithExpenses,
+                          true
+                        )}
+                        className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 font-bold text-xs hover:bg-slate-100"
+                      >
+                        🔄 Reset đồng bộ
+                      </button>
                       {selectedMonth !== 'all' && !isMonthLocked(selectedMonth) && (
                         <button
                           onClick={() => runProtectedAction(
@@ -923,11 +989,31 @@
                       <h2 className="text-lg font-extrabold">Quyết toán & Chuyển khoản</h2>
                       <p className="text-xs text-slate-500">Đồng bộ trực tiếp với bảng Chi tiêu • {filteredExpenses.length} khoản chi • Tổng: <b>{fmt(totalFilteredExpense)}</b></p>
                     </div>
-                    <select value={selectedMonth} onChange={e => setSelectedMonth(e.target.value)} className={`px-3 py-2 rounded-xl border text-xs font-bold ${dark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}>
-                      <option value="all">Tất cả tháng</option>
-                      {allMonths.map(m => <option key={m} value={m}>Tháng {m} {isMonthLocked(m) ? '(Đã khóa)' : ''}</option>)}
-                    </select>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select value={selectedMonth} onChange={e => setSelectedMonth(e.target.value)} className={`px-3 py-2 rounded-xl border text-xs font-bold ${dark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}>
+                        <option value="all">Tất cả tháng</option>
+                        {allMonths.map(m => <option key={m} value={m}>Tháng {m} {isMonthLocked(m) ? '(Đã khóa)' : ''}</option>)}
+                      </select>
+                      <button
+                        onClick={() => runProtectedAction(
+                          'Reset đồng bộ Chi tiêu',
+                          'Xóa lịch sử chuyển khoản bù trừ để đồng bộ lại Quyết toán theo Chi tiêu.',
+                          resetSyncWithExpenses,
+                          true
+                        )}
+                        className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 font-bold text-xs hover:bg-slate-100"
+                      >
+                        🔄 Reset đồng bộ Chi tiêu
+                      </button>
+                    </div>
                   </div>
+
+                  {!room.passwordHash && (
+                    <div className="rounded-2xl border border-amber-300 bg-amber-50 text-amber-900 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <span>Phòng chưa đặt mật khẩu — cần đặt mật khẩu trước khi xác nhận chuyển khoản để tránh bấm nhầm.</span>
+                      <button onClick={() => setPasswordModal(true)} className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-extrabold">Đặt mật khẩu ngay</button>
+                    </div>
+                  )}
 
                   <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {settlementMatrix.map(({ member, payToOthers, totalReceive, totalPay, paidOut, receivedIn }) => {
@@ -960,7 +1046,7 @@
                             </div>
                             {(paidOut > 0 || receivedIn > 0) && (
                               <div className="pt-1 text-[11px] text-slate-400 flex items-center justify-between">
-                                <span>Đã trả: {fmt(paidOut)}</span>
+                                <span>Đã chuyển: {fmt(paidOut)}</span>
                                 <span>Đã nhận: {fmt(receivedIn)}</span>
                               </div>
                             )}
@@ -1221,7 +1307,8 @@
                   expenses: addExp ? [{ id: uid(), title: `[Hóa đơn] ${payBillModal.title}`, amount: Number(payBillModal.amount), category: 'Điện nước', payerId, date: payBillModal.dueDate || todayStr(), splitType: 'equal', participants: r.members.map(m => m.id) }, ...r.expenses] : r.expenses
                 }));
                 setPayBillModal(null);
-              }
+              },
+              true
             );
           }} />}
 
