@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Roommate 🎄 - Quản lý phòng trọ Noel</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    body { font-family: 'Be Vietnam Pro', sans-serif; margin: 0; }
+    @keyframes snow {
+      0% { transform: translateY(-10vh) translateX(0); opacity: 0.9; }
+      100% { transform: translateY(105vh) translateX(20px); opacity: 0.2; }
+    }
+    .snowflake {
+      position: fixed;
+      top: -10vh;
+      color: white;
+      user-select: none;
+      pointer-events: none;
+      z-index: 40;
+      animation: snow linear infinite;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+
+    const STORAGE_KEY = 'roommate_noel_html_v1';
+    const COLORS = ['#dc2626', '#059669', '#d97706', '#2563eb', '#7c3aed', '#db2777', '#0891b2'];
+    const CATEGORIES = ['Ăn uống', 'Điện nước', 'Internet', 'Đồ dùng chung', 'Tiền nhà', 'Khác'];
+
+    const uid = () => Math.random().toString(36).slice(2, 10);
+    const fmt = (n) => Number(n || 0).toLocaleString('vi-VN') + '₫';
+    const todayStr = () => new Date().toISOString().slice(0, 10);
+
+    const createEmptyRoom = (name, badge, ownerName, inviteCode) => ({
+      id: uid(),
+      roomName: name || 'Phòng trọ mới',
+      campusBadge: badge || 'Cộng đồng Noel',
+      inviteCode: inviteCode || ('RM-' + Math.floor(1000 + Math.random() * 9000)),
+      members: [
+        { id: uid(), name: ownerName || 'Chủ phòng', role: 'Chủ phòng', color: '#dc2626', bankName: '', bankAccount: '', bankHolder: '', qrImage: '' }
+      ],
+      expenses: [],
+      bills: [],
+      chores: [],
+      inventory: [],
+      settlements: []
+    });
+
+    const loadData = () => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.rooms) && parsed.rooms.length > 0) return parsed;
+        }
+      } catch (e) {}
+      const demo = createEmptyRoom('Phòng K67 Noel', 'Thủ Đức • UTC2', 'Cường', 'UTC2-2026');
+      demo.members.push(
+        { id: uid(), name: 'Hưng', role: 'Thành viên', color: '#059669', bankName: '', bankAccount: '', bankHolder: '', qrImage: '' },
+        { id: uid(), name: 'Đạt', role: 'Thành viên', color: '#d97706', bankName: '', bankAccount: '', bankHolder: '', qrImage: '' }
+      );
+      return { rooms: [demo] };
+    };
+
+    function Snowfall() {
+      const flakes = useMemo(() => Array.from({ length: 18 }, (_, i) => ({
+        id: i,
+        left: Math.random() * 100,
+        size: 10 + Math.random() * 14,
+        duration: 8 + Math.random() * 12,
+        delay: Math.random() * 8
+      })), []);
+      return (
+        <div className="pointer-events-none fixed inset-0 overflow-hidden z-30">
+          {flakes.map(f => (
+            <div key={f.id} className="snowflake opacity-70" style={{
+              left: f.left + '%',
+              fontSize: f.size + 'px',
+              animationDuration: f.duration + 's',
+              animationDelay: f.delay + 's'
+            }}>❄</div>
+          ))}
+        </div>
+      );
+    }
+
+    function computeBalances(room) {
+      const map = {};
+      room.members.forEach(m => { map[m.id] = 0; });
+      room.expenses.forEach(exp => {
+        const amt = Number(exp.amount || 0);
+        if (map[exp.payerId] !== undefined) map[exp.payerId] += amt;
+        const participants = exp.participants && exp.participants.length ? exp.participants : room.members.map(m => m.id);
+        if (exp.splitType === 'custom' && exp.customSplits) {
+          participants.forEach(pid => {
+            if (map[pid] !== undefined) map[pid] -= Number(exp.customSplits[pid] || 0);
+          });
+        } else {
+          const share = participants.length ? amt / participants.length : 0;
+          participants.forEach(pid => {
+            if (map[pid] !== undefined) map[pid] -= share;
+          });
+        }
+      });
+      room.settlements.forEach(s => {
+        const amt = Number(s.amount || 0);
+        if (map[s.fromId] !== undefined) map[s.fromId] += amt;
+        if (map[s.toId] !== undefined) map[s.toId] -= amt;
+      });
+      return map;
+    }
+
+    function computeTransfers(room, balances) {
+      const debtors = [];
+      const creditors = [];
+      room.members.forEach(m => {
+        const b = Math.round(balances[m.id] || 0);
+        if (b < -100) debtors.push({ id: m.id, amount: -b });
+        else if (b > 100) creditors.push({ id: m.id, amount: b });
+      });
+      debtors.sort((a, b) => b.amount - a.amount);
+      creditors.sort((a, b) => b.amount - a.amount);
+      const res = [];
+      let i = 0, j = 0;
+      while (i < debtors.length && j < creditors.length) {
+        const pay = Math.min(debtors[i].amount, creditors[j].amount);
+        if (pay > 0) res.push({ fromId: debtors[i].id, toId: creditors[j].id, amount: pay });
+        debtors[i].amount -= pay;
+        creditors[j].amount -= pay;
+        if (debtors[i].amount <= 100) i++;
+        if (creditors[j].amount <= 100) j++;
+      }
+      return res;
+    }
+
+    function App() {
+      const [db, setDb] = useState(loadData);
+      const [roomId, setRoomId] = useState(() => localStorage.getItem('rm_cur_room') || null);
+      const [memberId, setMemberId] = useState(() => localStorage.getItem('rm_cur_member') || null);
+      const [tab, setTab] = useState('dashboard');
+      const [dark, setDark] = useState(false);
+
+      const [loginMode, setLoginMode] = useState('join');
+      const [joinCode, setJoinCode] = useState('UTC2-2026');
+      const [joinName, setJoinName] = useState('');
+      const [newRoomName, setNewRoomName] = useState('');
+      const [newRoomBadge, setNewRoomBadge] = useState('');
+      const [newOwnerName, setNewOwnerName] = useState('');
+      const [loginErr, setLoginErr] = useState('');
+
+      const [expModal, setExpModal] = useState(null);
+      const [memberModal, setMemberModal] = useState(null);
+      const [qrModal, setQrModal] = useState(null);
+      const [payBillModal, setPayBillModal] = useState(null);
+      const [billMonth, setBillMonth] = useState('all');
+
+      useEffect(() => {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+      }, [db]);
+
+      useEffect(() => {
+        if (roomId) localStorage.setItem('rm_cur_room', roomId);
+        else localStorage.removeItem('rm_cur_room');
+      }, [roomId]);
+
+      useEffect(() => {
+        if (memberId) localStorage.setItem('rm_cur_member', memberId);
+        else localStorage.removeItem('rm_cur_member');
+      }, [memberId]);
+
+      const room = db.rooms.find(r => r.id === roomId) || null;
+      const me = room ? (room.members.find(m => m.id === memberId) || room.members[0]) : null;
+
+      const updateRoom = (updater) => {
+        setDb(prev => ({
+          ...prev,
+          rooms: prev.rooms.map(r => r.id === roomId ? (typeof updater === 'function' ? updater(r) : updater) : r)
+        }));
+      };
+
+      const balances = useMemo(() => room ? computeBalances(room) : {}, [room]);
+      const transfers = useMemo(() => room ? computeTransfers(room, balances) : [], [room, balances]);
+      const memberById = (id) => room?.members.find(m => m.id === id) || { name: '?', color: '#64748b' };
+
+      const handleJoin = (e) => {
+        e.preventDefault();
+        setLoginErr('');
+        const target = db.rooms.find(r => r.inviteCode.toUpperCase() === joinCode.trim().toUpperCase());
+        if (!target) {
+          setLoginErr('Không tìm thấy phòng với mã "' + joinCode + '". Hãy kiểm tra lại hoặc tạo phòng mới.');
+          return;
+        }
+        const trimmedName = joinName.trim();
+        let chosen = target.members.find(m => m.name.toLowerCase() === trimmedName.toLowerCase());
+        if (!chosen && trimmedName) {
+          chosen = {
+            id: uid(),
+            name: trimmedName,
+            role: 'Thành viên',
+            color: COLORS[target.members.length % COLORS.length],
+            bankName: '', bankAccount: '', bankHolder: '', qrImage: ''
+          };
+          setDb(prev => ({
+            ...prev,
+            rooms: prev.rooms.map(r => r.id === target.id ? { ...r, members: [...r.members, chosen] } : r)
+          }));
+        }
+        setRoomId(target.id);
+        setMemberId(chosen ? chosen.id : target.members[0].id);
+        setTab('dashboard');
+      };
+
+      const handleCreateRoom = (e) => {
+        e.preventDefault();
+        setLoginErr('');
+        if (!newRoomName.trim() || !newOwnerName.trim()) {
+          setLoginErr('Vui lòng nhập Tên phòng và Tên của bạn.');
+          return;
+        }
+        const created = createEmptyRoom(newRoomName.trim(), newRoomBadge.trim() || 'Cộng đồng', newOwnerName.trim());
+        setDb(prev => ({ ...prev, rooms: [...prev.rooms, created] }));
+        setRoomId(created.id);
+        setMemberId(created.members[0].id);
+        setTab('dashboard');
+      };
+
+      const handleLogout = () => {
+        setRoomId(null);
+        setMemberId(null);
+      };
+
+      const exportCSV = () => {
+        if (!room) return;
+        const rows = [['Ngày', 'Nội dung', 'Danh mục', 'Người chi', 'Số tiền']];
+        room.expenses.forEach(e => {
+          rows.push([e.date, '"' + e.title.replace(/"/g, '""') + '"', e.category, memberById(e.payerId).name, e.amount]);
+        });
+        const csv = '\uFEFF' + rows.map(r => r.join(',')).join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `roommate-${room.inviteCode}.csv`;
+        a.click();
+      };
+
+      if (!room) {
+        return (
+          <div className="min-h-screen bg-gradient-to-br from-red-900 via-rose-800 to-emerald-950 flex items-center justify-center p-4 relative overflow-hidden">
+            <Snowfall />
+            <div className="bg-white/95 backdrop-blur-xl rounded-3xl shadow-2xl w-full max-w-md p-6 sm:p-8 relative z-40 border border-amber-200/60">
+              <div className="text-center mb-6">
+                <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-br from-red-600 to-emerald-700 text-3xl shadow-lg mb-3">🎄</div>
+                <h1 className="text-2xl font-extrabold text-slate-900">Roommate Noel</h1>
+                <p className="text-sm text-slate-500 mt-1">Quản lý phòng trọ cộng đồng • Đa phòng bằng mã</p>
+              </div>
+
+              <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-xl mb-5">
+                <button onClick={() => { setLoginMode('join'); setLoginErr(''); }} className={`py-2 text-sm font-bold rounded-lg transition ${loginMode === 'join' ? 'bg-white text-red-700 shadow-sm' : 'text-slate-500'}`}>Vào bằng mã</button>
+                <button onClick={() => { setLoginMode('create'); setLoginErr(''); }} className={`py-2 text-sm font-bold rounded-lg transition ${loginMode === 'create' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-500'}`}>Tạo phòng mới</button>
+              </div>
+
+              {loginErr && <div className="mb-4 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl p-3">{loginErr}</div>}
+
+              {loginMode === 'join' ? (
+                <form onSubmit={handleJoin} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Mã mời phòng</label>
+                    <input value={joinCode} onChange={e => setJoinCode(e.target.value)} placeholder="VD: UTC2-2026" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-red-500 outline-none uppercase font-mono font-bold tracking-wider" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Tên của bạn (để trống nếu vào người đầu tiên)</label>
+                    <input value={joinName} onChange={e => setJoinName(e.target.value)} placeholder="VD: Cường, Minh, Lan..." className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-red-500 outline-none" />
+                  </div>
+                  <button type="submit" className="w-full py-3 rounded-xl bg-gradient-to-r from-red-600 to-rose-700 text-white font-bold shadow-lg hover:opacity-95 transition">Vào phòng 🎅</button>
+                  <div className="pt-2 border-t border-slate-100">
+                    <p className="text-[11px] text-slate-400 text-center">Các phòng hiện có trên máy: {db.rooms.map(r => (
+                      <button key={r.id} type="button" onClick={() => setJoinCode(r.inviteCode)} className="mx-1 underline font-mono text-emerald-700 font-bold">{r.inviteCode}</button>
+                    ))}</p>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleCreateRoom} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Tên phòng *</label>
+                    <input value={newRoomName} onChange={e => setNewRoomName(e.target.value)} placeholder="VD: Phòng 302 Nhà Trọ Xanh" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Khu vực / Ghi chú</label>
+                    <input value={newRoomBadge} onChange={e => setNewRoomBadge(e.target.value)} placeholder="VD: Thủ Đức • TP.HCM" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Tên chủ phòng *</label>
+                    <input value={newOwnerName} onChange={e => setNewOwnerName(e.target.value)} placeholder="VD: Nam" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500 outline-none" />
+                  </div>
+                  <button type="submit" className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 text-white font-bold shadow-lg hover:opacity-95 transition">Tạo phòng & Bắt đầu 0₫ 🎁</button>
+                </form>
+              )}
+            </div>
+          </div>
+        );
+      }
+
+      const bgClass = dark ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900';
+      const cardClass = dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200/80';
+
+      const navItems = [
+        { id: 'dashboard', label: 'Tổng quan', icon: '🏠' },
+        { id: 'expenses', label: 'Chi tiêu', icon: '💸' },
+        { id: 'settlement', label: 'Quyết toán', icon: '🤝' },
+        { id: 'bills', label: 'Hóa đơn', icon: '🧾' },
+        { id: 'chores', label: 'Việc nhà', icon: '🧹' },
+        { id: 'inventory', label: 'Kho đồ', icon: '📦' },
+        { id: 'members', label: 'Thành viên', icon: '⚙️' },
+      ];
+
+      const totalExpense = room.expenses.reduce((s, e) => s + Number(e.amount || 0), 0);
+      const myBalance = Math.round(balances[me.id] || 0);
+
+      const billMonths = Array.from(new Set(room.bills.map(b => (b.dueDate || b.paidAt || todayStr()).slice(0, 7)))).sort().reverse();
+      const filteredBills = billMonth === 'all' ? room.bills : room.bills.filter(b => (b.dueDate || b.paidAt || '').slice(0, 7) === billMonth);
+
+      return (
+        <div className={`min-h-screen flex ${bgClass} transition-colors`}>
+          <Snowfall />
+          <aside className={`hidden md:flex flex-col w-64 border-r ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'} p-4 sticky top-0 h-screen z-20`}>
+            <div className="flex items-center gap-3 px-2 mb-6">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-red-600 to-emerald-700 flex items-center justify-center text-xl shadow">🎄</div>
+              <div className="min-w-0">
+                <div className="font-extrabold text-sm truncate">{room.roomName}</div>
+                <div className="text-[11px] text-amber-600 font-bold font-mono">{room.inviteCode}</div>
+              </div>
+            </div>
+            <nav className="space-y-1 flex-1">
+              {navItems.map(item => (
+                <button key={item.id} onClick={() => setTab(item.id)} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition ${tab === item.id ? 'bg-red-600 text-white shadow' : dark ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-slate-100'}`}>
+                  <span>{item.icon}</span><span>{item.label}</span>
+                </button>
+              ))}
+            </nav>
+            <div className={`pt-4 border-t ${dark ? 'border-slate-800' : 'border-slate-100'} space-y-2`}>
+              <button onClick={() => setDark(!dark)} className={`w-full py-2 px-3 rounded-xl text-xs font-bold border ${dark ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-200 hover:bg-slate-50'}`}>
+                {dark ? '☀️ Chế độ Sáng' : '🌙 Chế độ Tối'}
+              </button>
+              <button onClick={handleLogout} className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-red-50 hover:text-red-700 transition">
+                🚪 Đăng xuất / Đổi phòng
+              </button>
+            </div>
+          </aside>
+
+          <main className="flex-1 min-w-0 pb-24 md:pb-8 relative z-10">
+            <header className={`sticky top-0 z-20 backdrop-blur-md border-b px-4 sm:px-6 py-3 flex items-center justify-between ${dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white/85 border-slate-200'}`}>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="md:hidden text-xl">🎄</span>
+                <div className="truncate">
+                  <div className="font-extrabold text-sm sm:text-base truncate">{navItems.find(i => i.id === tab)?.label}</div>
+                  <div className="text-[11px] text-slate-500">{room.roomName} • Xin chào, <b>{me.name}</b></div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={exportCSV} className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100">📥 CSV</button>
+                <button onClick={() => setDark(!dark)} className="md:hidden p-2 rounded-lg border text-xs">{dark ? '☀️' : '🌙'}</button>
+                <button onClick={handleLogout} className="md:hidden px-2.5 py-1.5 rounded-lg bg-red-50 text-red-700 text-xs font-bold">Thoát</button>
+              </div>
+            </header>
+
+            <div className="max-w-5xl mx-auto p-4 sm:p-6 space-y-5">
+              {tab === 'dashboard' && (
+                <>
+                  <div className="rounded-3xl p-5 sm:p-6 text-white bg-gradient-to-r from-red-700 via-rose-700 to-emerald-800 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-semibold text-amber-200 uppercase tracking-wider">Số dư cá nhân • {room.inviteCode}</div>
+                      <div className="text-3xl sm:text-4xl font-extrabold mt-1">{myBalance >= 0 ? '+' : ''}{fmt(myBalance)}</div>
+                      <div className="text-xs text-white/80 mt-1">{myBalance > 0 ? 'Người khác đang nợ bạn' : myBalance < 0 ? 'Bạn đang cần thanh toán lại' : 'Bạn đã thanh toán sòng phẳng 0₫'}</div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button onClick={() => setExpModal('new')} className="px-4 py-2.5 rounded-xl bg-amber-400 text-slate-900 font-extrabold text-sm shadow hover:bg-amber-300">+ Thêm chi tiêu</button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className={`rounded-2xl p-4 border ${cardClass}`}>
+                      <div className="text-xs text-slate-500">Tổng chi tiêu</div>
+                      <div className="text-lg font-extrabold mt-1 text-red-600">{fmt(totalExpense)}</div>
+                    </div>
+                    <div className={`rounded-2xl p-4 border ${cardClass}`}>
+                      <div className="text-xs text-slate-500">Hóa đơn chưa đóng</div>
+                      <div className="text-lg font-extrabold mt-1 text-amber-600">{room.bills.filter(b => !b.paid).length}</div>
+                    </div>
+                    <div className={`rounded-2xl p-4 border ${cardClass}`}>
+                      <div className="text-xs text-slate-500">Thành viên</div>
+                      <div className="text-lg font-extrabold mt-1 text-emerald-600">{room.members.length} người</div>
+                    </div>
+                    <div className={`rounded-2xl p-4 border ${cardClass}`}>
+                      <div className="text-xs text-slate-500">Mã mời phòng</div>
+                      <div className="text-lg font-extrabold mt-1 font-mono">{room.inviteCode}</div>
+                    </div>
+                  </div>
+
+                  <div className={`rounded-2xl p-5 border ${cardClass}`}>
+                    <div className="flex items-center justify-between mb-3">
+                      <h3 className="font-bold">Chi tiêu gần đây</h3>
+                      <button onClick={() => setTab('expenses')} className="text-xs font-bold text-red-600 hover:underline">Xem tất cả</button>
+                    </div>
+                    {room.expenses.length === 0 ? (
+                      <div className="text-center py-8 text-sm text-slate-400">Chưa có chi tiêu nào (0₫). Hãy nhấn "+ Thêm chi tiêu" để bắt đầu!</div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {room.expenses.slice(0, 5).map(e => (
+                          <div key={e.id} className="py-3 flex items-center justify-between gap-3">
+                            <div>
+                              <div className="font-semibold text-sm">{e.title}</div>
+                              <div className="text-xs text-slate-500">{e.date} • {e.category} • Trả bởi <b>{memberById(e.payerId).name}</b></div>
+                            </div>
+                            <div className="font-extrabold text-sm text-red-600">{fmt(e.amount)}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {tab === 'expenses' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-extrabold">Danh sách chi tiêu ({room.expenses.length})</h2>
+                    <button onClick={() => setExpModal('new')} className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold text-sm shadow">+ Thêm mới</button>
+                  </div>
+                  <div className={`rounded-2xl border overflow-hidden ${cardClass}`}>
+                    {room.expenses.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-400">Chưa có dữ liệu chi tiêu (0₫).</div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {room.expenses.map(e => (
+                          <div key={e.id} className="p-4 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm truncate">{e.title}</div>
+                              <div className="text-xs text-slate-500">{e.date} • {e.category} • <b>{memberById(e.payerId).name}</b> trả • Chia {e.splitType === 'custom' ? 'tùy chỉnh' : 'đều'}</div>
+                            </div>
+                            <div className="flex items-center gap-3 shrink-0">
+                              <span className="font-extrabold text-sm text-red-600">{fmt(e.amount)}</span>
+                              <button onClick={() => setExpModal(e)} className="text-xs font-bold text-blue-600 hover:underline">Sửa</button>
+                              <button onClick={() => {
+                                if (confirm('Xóa khoản chi này?')) updateRoom(r => ({ ...r, expenses: r.expenses.filter(x => x.id !== e.id) }));
+                              }} className="text-xs font-bold text-rose-600 hover:underline">Xóa</button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'settlement' && (
+                <div className="space-y-4">
+                  <h2 className="text-lg font-extrabold">Quyết toán & Chuyển khoản</h2>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {room.members.map(m => {
+                      const b = Math.round(balances[m.id] || 0);
+                      return (
+                        <div key={m.id} className={`rounded-2xl p-4 border ${cardClass} flex items-center justify-between`}>
+                          <div className="flex items-center gap-3">
+                            <div className="w-9 h-9 rounded-full text-white font-bold flex items-center justify-center text-sm" style={{ backgroundColor: m.color }}>{m.name[0]}</div>
+                            <div className="font-bold text-sm">{m.name}</div>
+                          </div>
+                          <div className={`font-extrabold text-sm ${b > 0 ? 'text-emerald-600' : b < 0 ? 'text-red-600' : 'text-slate-400'}`}>
+                            {b > 0 ? '+' : ''}{fmt(b)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className={`rounded-2xl p-5 border ${cardClass}`}>
+                    <h3 className="font-bold mb-3">Gợi ý chuyển khoản tối ưu</h3>
+                    {transfers.length === 0 ? (
+                      <div className="text-sm text-emerald-600 font-semibold py-4">🎉 Tuyệt vời! Mọi người đã thanh toán xong (0₫).</div>
+                    ) : (
+                      <div className="space-y-3">
+                        {transfers.map((t, idx) => {
+                          const from = memberById(t.fromId);
+                          const to = memberById(t.toId);
+                          return (
+                            <div key={idx} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="text-sm">
+                                <b>{from.name}</b> chuyển cho <b>{to.name}</b> <span className="font-extrabold text-red-600 ml-1">{fmt(t.amount)}</span>
+                              </div>
+                              <div className="flex gap-2">
+                                {(to.qrImage || to.bankAccount) && (
+                                  <button onClick={() => setQrModal({ member: to, amount: t.amount, note: `${from.name} tra tien phong` })} className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-900 font-bold text-xs">Mã QR</button>
+                                )}
+                                <button onClick={() => {
+                                  updateRoom(r => ({
+                                    ...r,
+                                    settlements: [{ id: uid(), fromId: t.fromId, toId: t.toId, amount: t.amount, date: todayStr() }, ...r.settlements]
+                                  }));
+                                }} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold text-xs">Đã chuyển</button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'bills' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h2 className="text-lg font-extrabold">Hóa đơn hàng tháng</h2>
+                    <div className="flex items-center gap-2">
+                      <select value={billMonth} onChange={e => setBillMonth(e.target.value)} className={`px-3 py-2 rounded-xl border text-xs font-bold ${dark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}>
+                        <option value="all">Tất cả tháng</option>
+                        {billMonths.map(m => <option key={m} value={m}>Tháng {m}</option>)}
+                      </select>
+                      <button onClick={() => {
+                        const title = prompt('Tên hóa đơn (VD: Tiền điện T12):');
+                        if (!title) return;
+                        const amt = Number(prompt('Số tiền (VNĐ):', '0') || 0);
+                        const due = prompt('Hạn đóng (YYYY-MM-DD):', todayStr()) || todayStr();
+                        updateRoom(r => ({ ...r, bills: [{ id: uid(), title, amount: amt, dueDate: due, paid: false }, ...r.bills] }));
+                      }} className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold text-xs">+ Thêm hóa đơn</button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className={`rounded-2xl p-3.5 border ${cardClass}`}>
+                      <div className="text-[11px] text-slate-500">Tổng hóa đơn</div>
+                      <div className="font-extrabold text-sm sm:text-base mt-0.5">{fmt(filteredBills.reduce((s, b) => s + Number(b.amount || 0), 0))}</div>
+                    </div>
+                    <div className={`rounded-2xl p-3.5 border ${cardClass}`}>
+                      <div className="text-[11px] text-emerald-600">Đã đóng</div>
+                      <div className="font-extrabold text-sm sm:text-base mt-0.5 text-emerald-600">{fmt(filteredBills.filter(b => b.paid).reduce((s, b) => s + Number(b.amount || 0), 0))}</div>
+                    </div>
+                    <div className={`rounded-2xl p-3.5 border ${cardClass}`}>
+                      <div className="text-[11px] text-amber-600">Chưa đóng</div>
+                      <div className="font-extrabold text-sm sm:text-base mt-0.5 text-amber-600">{fmt(filteredBills.filter(b => !b.paid).reduce((s, b) => s + Number(b.amount || 0), 0))}</div>
+                    </div>
+                  </div>
+
+                  <div className={`rounded-2xl border overflow-hidden ${cardClass}`}>
+                    {filteredBills.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-400">Chưa có hóa đơn nào trong tháng này.</div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {filteredBills.map(b => (
+                          <div key={b.id} className="p-4 flex items-center justify-between gap-3">
+                            <div>
+                              <div className="font-bold text-sm flex items-center gap-2">
+                                {b.title}
+                                <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${b.paid ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{b.paid ? 'Đã đóng' : 'Chưa đóng'}</span>
+                              </div>
+                              <div className="text-xs text-slate-500">Hạn: {b.dueDate}</div>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <span className="font-extrabold text-sm">{fmt(b.amount)}</span>
+                              {!b.paid && (
+                                <button onClick={() => setPayBillModal(b)} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">Đóng tiền</button>
+                              )}
+                              <button onClick={() => updateRoom(r => ({ ...r, bills: r.bills.filter(x => x.id !== b.id) }))} className="text-xs text-rose-500 font-bold">Xóa</button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'chores' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-extrabold">Việc nhà</h2>
+                    <button onClick={() => {
+                      const title = prompt('Tên việc nhà (VD: Đổ rác, Quét phòng):');
+                      if (!title) return;
+                      updateRoom(r => ({ ...r, chores: [...r.chores, { id: uid(), title, assigneeId: r.members[0]?.id, done: false }] }));
+                    }} className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold text-xs">+ Thêm việc</button>
+                  </div>
+                  <div className={`rounded-2xl border divide-y divide-slate-100 dark:divide-slate-800 ${cardClass}`}>
+                    {room.chores.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-400">Chưa có danh sách việc nhà.</div>
+                    ) : room.chores.map(c => (
+                      <div key={c.id} className="p-4 flex items-center justify-between gap-3">
+                        <label className="flex items-center gap-3 cursor-pointer">
+                          <input type="checkbox" checked={!!c.done} onChange={() => updateRoom(r => ({ ...r, chores: r.chores.map(x => x.id === c.id ? { ...x, done: !x.done } : x) }))} className="w-4 h-4 accent-emerald-600" />
+                          <span className={`font-semibold text-sm ${c.done ? 'line-through text-slate-400' : ''}`}>{c.title}</span>
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 font-bold">{memberById(c.assigneeId).name}</span>
+                          <button onClick={() => {
+                            const idx = room.members.findIndex(m => m.id === c.assigneeId);
+                            const next = room.members[(idx + 1) % room.members.length];
+                            updateRoom(r => ({ ...r, chores: r.chores.map(x => x.id === c.id ? { ...x, assigneeId: next.id, done: false } : x) }));
+                          }} className="text-xs font-bold text-emerald-600">Đổi lượt</button>
+                          <button onClick={() => updateRoom(r => ({ ...r, chores: r.chores.filter(x => x.id !== c.id) }))} className="text-xs text-rose-500">Xóa</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'inventory' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-extrabold">Kho đồ chung</h2>
+                    <button onClick={() => {
+                      const name = prompt('Tên đồ dùng (VD: Nước rửa chén, Giấy vệ sinh):');
+                      if (!name) return;
+                      updateRoom(r => ({ ...r, inventory: [...r.inventory, { id: uid(), name, qty: 1 }] }));
+                    }} className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold text-xs">+ Thêm đồ</button>
+                  </div>
+                  <div className={`rounded-2xl border divide-y divide-slate-100 dark:divide-slate-800 ${cardClass}`}>
+                    {room.inventory.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-400">Kho đồ chung đang trống.</div>
+                    ) : room.inventory.map(item => (
+                      <div key={item.id} className="p-4 flex items-center justify-between">
+                        <div>
+                          <div className="font-bold text-sm">{item.name}</div>
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${item.qty > 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>{item.qty > 0 ? 'Còn hàng' : 'Hết hàng'}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => updateRoom(r => ({ ...r, inventory: r.inventory.map(x => x.id === item.id ? { ...x, qty: Math.max(0, x.qty - 1) } : x) }))} className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-800 font-bold">-</button>
+                          <span className="w-8 text-center font-bold text-sm">{item.qty}</span>
+                          <button onClick={() => updateRoom(r => ({ ...r, inventory: r.inventory.map(x => x.id === item.id ? { ...x, qty: x.qty + 1 } : x) }))} className="w-7 h-7 rounded-lg bg-emerald-600 text-white font-bold">+</button>
+                          <button onClick={() => updateRoom(r => ({ ...r, inventory: r.inventory.filter(x => x.id !== item.id) }))} className="ml-2 text-xs text-rose-500">Xóa</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'members' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-lg font-extrabold">Thành viên & Mã QR cá nhân</h2>
+                      <p className="text-xs text-slate-500">Mã mời phòng: <b className="font-mono text-red-600">{room.inviteCode}</b></p>
+                    </div>
+                    <div className="flex gap-2">
+                      <button onClick={() => {
+                        if (confirm('Xóa trắng toàn bộ chi tiêu, hóa đơn, việc nhà về 0?')) {
+                          updateRoom(r => ({ ...r, expenses: [], bills: [], chores: [], inventory: [], settlements: [] }));
+                        }
+                      }} className="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 text-xs font-bold">Xóa trắng về 0</button>
+                      <button onClick={() => setMemberModal('new')} className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold text-xs">+ Thêm thành viên</button>
+                    </div>
+                  </div>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {room.members.map(m => (
+                      <div key={m.id} className={`rounded-2xl p-4 border ${cardClass} flex flex-col gap-3`}>
+                        <div className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-2xl text-white font-extrabold flex items-center justify-center text-lg shadow" style={{ backgroundColor: m.color }}>{m.name[0]}</div>
+                          <div className="min-w-0">
+                            <div className="font-bold truncate">{m.name}</div>
+                            <div className="text-xs text-slate-500">{m.role || 'Thành viên'}</div>
+                          </div>
+                        </div>
+                        <div className="text-xs text-slate-500 space-y-0.5 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl">
+                          <div>Ngân hàng: <b>{m.bankName || 'Chưa cập nhật'}</b></div>
+                          <div>STK: <b>{m.bankAccount || 'Chưa cập nhật'}</b></div>
+                          <div>Mã QR tải lên: <b className={m.qrImage ? 'text-emerald-600' : 'text-slate-400'}>{m.qrImage ? 'Đã có ảnh QR' : 'Chưa tải ảnh'}</b></div>
+                        </div>
+                        <div className="flex gap-2 mt-auto">
+                          <button onClick={() => setMemberModal(m)} className="flex-1 py-1.5 rounded-lg border text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800">Sửa / Tải QR</button>
+                          {(m.qrImage || m.bankAccount) && (
+                            <button onClick={() => setQrModal({ member: m, amount: 0, note: '' })} className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-900 text-xs font-bold">Xem QR</button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </main>
+
+          <nav className={`md:hidden fixed bottom-0 left-0 right-0 z-30 border-t flex overflow-x-auto no-scrollbar ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
+            {navItems.map(item => (
+              <button key={item.id} onClick={() => setTab(item.id)} className={`flex-1 min-w-[64px] py-2 flex flex-col items-center gap-0.5 text-[10px] font-bold ${tab === item.id ? 'text-red-600' : 'text-slate-500'}`}>
+                <span className="text-base">{item.icon}</span><span>{item.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          {expModal && (
+            <ExpenseModal
+              room={room}
+              initial={expModal === 'new' ? null : expModal}
+              defaultPayer={me.id}
+              onClose={() => setExpModal(null)}
+              onSave={(exp) => {
+                updateRoom(r => {
+                  const exists = r.expenses.some(x => x.id === exp.id);
+                  return { ...r, expenses: exists ? r.expenses.map(x => x.id === exp.id ? exp : x) : [exp, ...r.expenses] };
+                });
+                setExpModal(null);
+              }}
+            />
+          )}
+
+          {memberModal && (
+            <MemberModal
+              initial={memberModal === 'new' ? null : memberModal}
+              onClose={() => setMemberModal(null)}
+              onSave={(m) => {
+                updateRoom(r => {
+                  const exists = r.members.some(x => x.id === m.id);
+                  return { ...r, members: exists ? r.members.map(x => x.id === m.id ? m : x) : [...r.members, m] };
+                });
+                setMemberModal(null);
+              }}
+            />
+          )}
+
+          {payBillModal && (
+            <PayBillModal
+              bill={payBillModal}
+              members={room.members}
+              defaultPayer={me.id}
+              onClose={() => setPayBillModal(null)}
+              onConfirm={(payerId, addExp) => {
+                updateRoom(r => ({
+                  ...r,
+                  bills: r.bills.map(b => b.id === payBillModal.id ? { ...b, paid: true, paidAt: todayStr() } : b),
+                  expenses: addExp ? [{
+                    id: uid(), title: `[Hóa đơn] ${payBillModal.title}`, amount: Number(payBillModal.amount),
+                    category: 'Điện nước', payerId, date: todayStr(), splitType: 'equal',
+                    participants: r.members.map(m => m.id)
+                  }, ...r.expenses] : r.expenses
+                }));
+                setPayBillModal(null);
+              }}
+            />
+          )}
+
+          {qrModal && <QrModal info={qrModal} onClose={() => setQrModal(null)} />}
+        </div>
+      );
+    }
+
+    function ExpenseModal({ room, initial, defaultPayer, onClose, onSave }) {
+      const [title, setTitle] = useState(initial?.title || '');
+      const [amount, setAmount] = useState(initial?.amount || '');
+      const [category, setCategory] = useState(initial?.category || CATEGORIES[0]);
+      const [payerId, setPayerId] = useState(initial?.payerId || defaultPayer);
+      const [date, setDate] = useState(initial?.date || todayStr());
+
+      const submit = (e) => {
+        e.preventDefault();
+        if (!title.trim() || Number(amount) <= 0) return;
+        onSave({
+          id: initial?.id || uid(),
+          title: title.trim(),
+          amount: Number(amount),
+          category, payerId, date,
+          splitType: 'equal',
+          participants: room.members.map(m => m.id)
+        });
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form onSubmit={submit} className="bg-white text-slate-900 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl">
+            <h3 className="text-lg font-extrabold">{initial ? 'Sửa chi tiêu' : 'Thêm chi tiêu mới'}</h3>
+            <input required value={title} onChange={e => setTitle(e.target.value)} placeholder="Nội dung (VD: Đi chợ, Tiền nước...)" className="w-full px-3.5 py-2.5 rounded-xl border outline-none" />
+            <input required type="number" min="1" value={amount} onChange={e => setAmount(e.target.value)} placeholder="Số tiền (VNĐ)" className="w-full px-3.5 py-2.5 rounded-xl border outline-none" />
+            <div className="grid grid-cols-2 gap-3">
+              <select value={category} onChange={e => setCategory(e.target.value)} className="px-3 py-2.5 rounded-xl border">{CATEGORIES.map(c => <option key={c}>{c}</option>)}</select>
+              <select value={payerId} onChange={e => setPayerId(e.target.value)} className="px-3 py-2.5 rounded-xl border">{room.members.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
+            </div>
+            <input type="date" value={date} onChange={e => setDate(e.target.value)} className="w-full px-3.5 py-2.5 rounded-xl border" />
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl border font-bold text-sm">Hủy</button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold text-sm">Lưu</button>
+            </div>
+          </form>
+        </div>
+      );
+    }
+
+    function MemberModal({ initial, onClose, onSave }) {
+      const [name, setName] = useState(initial?.name || '');
+      const [role, setRole] = useState(initial?.role || 'Thành viên');
+      const [color, setColor] = useState(initial?.color || COLORS[0]);
+      const [bankName, setBankName] = useState(initial?.bankName || '');
+      const [bankAccount, setBankAccount] = useState(initial?.bankAccount || '');
+      const [qrImage, setQrImage] = useState(initial?.qrImage || '');
+
+      const onFile = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => setQrImage(reader.result);
+        reader.readAsDataURL(file);
+      };
+
+      const submit = (e) => {
+        e.preventDefault();
+        if (!name.trim()) return;
+        onSave({ id: initial?.id || uid(), name: name.trim(), role, color, bankName, bankAccount, bankHolder: name.trim(), qrImage });
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <form onSubmit={submit} className="bg-white text-slate-900 rounded-2xl w-full max-w-md p-6 space-y-3 shadow-2xl my-6">
+            <h3 className="text-lg font-extrabold">{initial ? 'Chỉnh sửa thành viên' : 'Thêm thành viên'}</h3>
+            <input required value={name} onChange={e => setName(e.target.value)} placeholder="Tên thành viên" className="w-full px-3.5 py-2 rounded-xl border" />
+            <input value={role} onChange={e => setRole(e.target.value)} placeholder="Vai trò (Chủ phòng / Thành viên)" className="w-full px-3.5 py-2 rounded-xl border" />
+            <div className="flex gap-2">{COLORS.map(c => <button key={c} type="button" onClick={() => setColor(c)} className={`w-7 h-7 rounded-full border-2 ${color === c ? 'border-slate-900 scale-110' : 'border-transparent'}`} style={{ backgroundColor: c }} />)}</div>
+            <input value={bankName} onChange={e => setBankName(e.target.value)} placeholder="Ngân hàng (VD: MB, VCB, TCB)" className="w-full px-3.5 py-2 rounded-xl border" />
+            <input value={bankAccount} onChange={e => setBankAccount(e.target.value)} placeholder="Số tài khoản" className="w-full px-3.5 py-2 rounded-xl border" />
+            <div className="border-2 border-dashed rounded-xl p-3 text-center">
+              <label className="block text-xs font-bold text-slate-600 mb-2">Tải ảnh mã QR cá nhân lên</label>
+              <input type="file" accept="image/*" onChange={onFile} className="text-xs w-full" />
+              {qrImage && (
+                <div className="mt-2">
+                  <img src={qrImage} alt="QR preview" className="mx-auto max-h-36 rounded-lg border" />
+                  <button type="button" onClick={() => setQrImage('')} className="text-xs text-rose-600 font-bold mt-1">Xóa ảnh QR</button>
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl border font-bold text-sm">Hủy</button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold text-sm">Lưu</button>
+            </div>
+          </form>
+        </div>
+      );
+    }
+
+    function PayBillModal({ bill, members, defaultPayer, onClose, onConfirm }) {
+      const [payerId, setPayerId] = useState(defaultPayer);
+      const [addExp, setAddExp] = useState(true);
+      return (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white text-slate-900 rounded-2xl w-full max-w-sm p-6 space-y-4 shadow-2xl">
+            <h3 className="font-extrabold text-lg">Đóng hóa đơn</h3>
+            <div className="text-sm"><b>{bill.title}</b> — <span className="text-red-600 font-extrabold">{fmt(bill.amount)}</span></div>
+            <select value={payerId} onChange={e => setPayerId(e.target.value)} className="w-full px-3 py-2 rounded-xl border">{members.map(m => <option key={m.id} value={m.id}>{m.name} đóng</option>)}</select>
+            <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" checked={addExp} onChange={e => setAddExp(e.target.checked)} /> Tự động ghi vào mục Chi tiêu để chia đều</label>
+            <div className="flex justify-end gap-2">
+              <button onClick={onClose} className="px-4 py-2 rounded-xl border text-sm font-bold">Hủy</button>
+              <button onClick={() => onConfirm(payerId, addExp)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-bold">Xác nhận</button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function QrModal({ info, onClose }) {
+      const { member, amount, note } = info;
+      const fallbackUrl = member.bankAccount && member.bankName
+        ? `https://img.vietqr.io/image/${encodeURIComponent(member.bankName)}-${encodeURIComponent(member.bankAccount)}-compact2.png?amount=${amount || 0}&addInfo=${encodeURIComponent(note || '')}`
+        : null;
+      const src = member.qrImage || fallbackUrl;
+      return (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={onClose}>
+          <div className="bg-white text-slate-900 rounded-2xl w-full max-w-xs p-5 text-center space-y-3 shadow-2xl" onClick={e => e.stopPropagation()}>
+            <h3 className="font-extrabold text-base">Mã QR • {member.name}</h3>
+            {amount > 0 && <div className="text-red-600 font-extrabold text-lg">{fmt(amount)}</div>}
+            {src ? <img src={src} alt="QR" className="mx-auto rounded-xl border max-h-72 object-contain" /> : <div className="py-10 text-xs text-slate-400">Chưa có ảnh QR hoặc thông tin ngân hàng.</div>}
+            {note && <div className="text-xs text-slate-500 bg-slate-50 p-2 rounded-lg">Nội dung: <b>{note}</b></div>}
+            <button onClick={onClose} className="w-full py-2 rounded-xl bg-slate-900 text-white font-bold text-sm">Đóng</button>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
